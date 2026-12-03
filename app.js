@@ -1,0 +1,931 @@
+'use strict';
+/* Comprobantes – app para cargar tickets/facturas/recibos.
+   Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
+   (vía Apps Script) cuando hay señal. */
+
+const VERSION = '1.3.0';
+const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
+const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
+  'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general'];
+const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const DIAS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+
+/* ---------- Íconos ---------- */
+const svg = (d, s = 24, w = 2) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const IC = {
+  atras: svg('<path d="M15 18l-6-6 6-6"/>'),
+  camara: svg('<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3.5"/>'),
+  sync: svg('<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/><path d="M3 21v-5h5"/>', 20),
+  grafico: svg('<path d="M21 12A9 9 0 1 1 12 3v9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/>', 20),
+  ajustes: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>', 20),
+  sinSenal: svg('<path d="M2 2l20 20"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M2 8.8a15 15 0 0 1 4.2-2.6"/><path d="M10.7 5.1A15 15 0 0 1 22 8.8"/><path d="M5 12.9a10 10 0 0 1 5.2-2.7"/><circle cx="12" cy="20" r="1"/>', 20),
+  ok: svg('<path d="M20 6L9 17l-5-5"/>', 22, 2.5),
+  okGrande: svg('<path d="M20 6L9 17l-5-5"/>', 42, 2.5),
+  reloj: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', 16),
+  sol: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>', 14),
+  qr: svg('<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8h3v3H7zM14 8h3v3h-3zM7 14h3v3H7zM14 14h3v3h-3z"/>', 20),
+  lupa: svg('<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>', 18),
+  izq: svg('<path d="M15 18l-6-6 6-6"/>', 18),
+  der: svg('<path d="M9 18l6-6-6-6"/>', 18),
+  alerta: svg('<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/>', 20)
+};
+
+/* ---------- Utilidades ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pesos = (n) => new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', minimumFractionDigits: 2 }).format(n || 0);
+const pesosCorto = (n) => new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', maximumFractionDigits: 0 }).format(n || 0);
+const pad = (n, l) => String(n).padStart(l, '0');
+const hoyISO = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}`; };
+const mesISO = (iso) => iso.slice(0, 7);
+const fechaCorta = (iso) => { const [y, m, d] = iso.split('-'); return `${d}/${m}/${y}`; };
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+
+function parseMonto(txt) {
+  let s = String(txt || '').replace(/[^\d.,-]/g, '');
+  if (!s) return NaN;
+  if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+  else if ((s.match(/\./g) || []).length > 1 || /\.\d{3}$/.test(s)) s = s.replace(/\./g, '');
+  return Math.round(parseFloat(s) * 100) / 100;
+}
+const montoTexto = (n) => isNaN(n) ? '' : new Intl.NumberFormat('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n);
+
+function etiquetaDia(iso) {
+  const hoy = hoyISO();
+  const d = new Date(iso + 'T12:00:00');
+  const ayer = new Date(); ayer.setDate(ayer.getDate() - 1);
+  const ayerISO = `${ayer.getFullYear()}-${pad(ayer.getMonth() + 1, 2)}-${pad(ayer.getDate(), 2)}`;
+  const base = `${DIAS[d.getDay()]} ${d.getDate()}`;
+  if (iso === hoy) return `Hoy · ${base}`;
+  if (iso === ayerISO) return `Ayer · ${base}`;
+  return base.charAt(0).toUpperCase() + base.slice(1);
+}
+
+let toastT;
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('ver');
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('ver'), 3200);
+}
+
+/* ---------- Base de datos local (IndexedDB) ---------- */
+const DB = {
+  db: null,
+  abrir() {
+    return new Promise((ok, mal) => {
+      const r = indexedDB.open('comprobantes', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('items', { keyPath: 'id' });
+      r.onsuccess = () => { this.db = r.result; ok(); };
+      r.onerror = () => mal(r.error);
+    });
+  },
+  tx(modo, fn) {
+    return new Promise((ok, mal) => {
+      const t = this.db.transaction('items', modo);
+      const res = fn(t.objectStore('items'));
+      t.oncomplete = () => ok(res && res.result);
+      t.onerror = () => mal(t.error);
+    });
+  },
+  todos() { return this.tx('readonly', (s) => s.getAll()); },
+  uno(id) { return this.tx('readonly', (s) => s.get(id)); },
+  guardar(it) { return this.tx('readwrite', (s) => s.put(it)); },
+  borrar(id) { return this.tx('readwrite', (s) => s.delete(id)); }
+};
+
+/* ---------- Configuración ---------- */
+const cfg = {
+  get() { try { return JSON.parse(localStorage.getItem('cfg') || '{}'); } catch (e) { return {}; } },
+  set(v) { localStorage.setItem('cfg', JSON.stringify(v)); }
+};
+
+/* ---------- Procesamiento de la foto ---------- */
+async function cargarImagen(file) {
+  if (window.createImageBitmap) {
+    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch (e) { /* sigue abajo */ }
+  }
+  return new Promise((ok, mal) => {
+    const img = new Image(); const u = URL.createObjectURL(file);
+    img.onload = () => { ok(img); };
+    img.onerror = mal; img.src = u;
+  });
+}
+
+function aCanvas(img, max) {
+  const w = img.width, h = img.height, k = Math.min(1, max / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * k); c.height = Math.round(h * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+
+// Aclara la foto: estira los niveles de cada color (el papel queda blanco,
+// el texto oscuro) y levanta un poco los tonos medios.
+function aclarar(origen) {
+  const c = document.createElement('canvas');
+  c.width = origen.width; c.height = origen.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(origen, 0, 0);
+  const im = ctx.getImageData(0, 0, c.width, c.height);
+  const p = im.data, n = p.length / 4;
+  const hist = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+  const paso = Math.max(1, Math.floor(n / 200000));
+  let muestras = 0;
+  for (let i = 0; i < n; i += paso) { const j = i * 4; hist[0][p[j]]++; hist[1][p[j + 1]]++; hist[2][p[j + 2]]++; muestras++; }
+  const luts = hist.map((h) => {
+    let acc = 0, lo = 0, hi = 255;
+    for (let v = 0; v < 256; v++) { acc += h[v]; if (acc >= muestras * 0.01) { lo = v; break; } }
+    acc = 0;
+    for (let v = 255; v >= 0; v--) { acc += h[v]; if (acc >= muestras * 0.04) { hi = v; break; } }
+    lo = Math.min(lo, 90);
+    if (hi - lo < 40) { lo = 0; hi = 255; }
+    const lut = new Uint8ClampedArray(256);
+    for (let v = 0; v < 256; v++) {
+      const x = Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+      lut[v] = Math.round(Math.pow(x, 0.85) * 255);
+    }
+    return lut;
+  });
+  for (let j = 0; j < p.length; j += 4) { p[j] = luts[0][p[j]]; p[j + 1] = luts[1][p[j + 1]]; p[j + 2] = luts[2][p[j + 2]]; }
+  ctx.putImageData(im, 0, 0);
+  return c;
+}
+
+const aBlob = (c, q = 0.8) => new Promise((ok) => c.toBlob(ok, 'image/jpeg', q));
+const miniatura = (c, max = 160) => aCanvas(c, max).toDataURL('image/jpeg', 0.6);
+
+async function procesarFoto(file) {
+  const img = await cargarImagen(file);
+  const base = aCanvas(img, 1600);
+  if (img.close) img.close();
+  const mejor = aclarar(base);
+  return {
+    original: await aBlob(base), aclarada: await aBlob(mejor),
+    vistaOriginal: await aBlob(aCanvas(base, 800), 0.75), vistaAclarada: await aBlob(aCanvas(mejor, 800), 0.75),
+    miniOriginal: miniatura(base), miniAclarada: miniatura(mejor),
+    canvas: mejor
+  };
+}
+
+/* ---------- QR de factura electrónica (ARCA/AFIP) ---------- */
+const hayLectorQR = () => 'BarcodeDetector' in window;
+const TIPO_CMP = { 1: 'Factura A', 6: 'Factura B', 11: 'Factura C' };
+
+async function leerQR(canvas) {
+  const det = new BarcodeDetector({ formats: ['qr_code'] });
+  const cods = await det.detect(canvas);
+  for (const cod of cods) {
+    const datos = interpretarQR(cod.rawValue);
+    if (datos) return datos;
+  }
+  return null;
+}
+
+function interpretarQR(texto) {
+  try {
+    const m = /[?&]p=([^&]+)/.exec(texto);
+    if (!m) return null;
+    let b = decodeURIComponent(m[1]).replace(/-/g, '+').replace(/_/g, '/');
+    while (b.length % 4) b += '=';
+    const j = JSON.parse(decodeURIComponent(escape(atob(b))));
+    return {
+      tipo: TIPO_CMP[j.tipoCmp] || null,
+      fecha: /^\d{4}-\d{2}-\d{2}$/.test(j.fecha) ? j.fecha : null,
+      nro: j.ptoVta && j.nroCmp ? `${pad(j.ptoVta, 4)}-${pad(j.nroCmp, 8)}` : null,
+      monto: Number(j.importe) || null,
+      moneda: j.moneda
+    };
+  } catch (e) { return null; }
+}
+
+/* ---------- Estado de la app ---------- */
+const E = {
+  vista: 'inicio', items: [], borrador: null, ultimoId: null, detalleId: null,
+  filtro: { mes: mesISO(hoyISO()), q: '', rubro: 'Todos' },
+  enviando: false, errorEnvio: '', urls: []
+};
+
+async function recargar() {
+  const todos = await DB.todos();
+  // Los que se están borrando ya no se muestran; quedan solo para avisarle a la planilla.
+  E.items = todos.filter((i) => i.estado !== 'borrando').sort((a, b) => (b.fecha + b.creado).localeCompare(a.fecha + a.creado));
+  E.borrandos = todos.filter((i) => i.estado === 'borrando');
+}
+const pendientes = () => E.items.filter((i) => i.estado === 'pendiente');
+
+function objUrl(blob) { const u = URL.createObjectURL(blob); E.urls.push(u); return u; }
+
+function ir(vista, extra = {}) {
+  if (vista === 'todos' && E.vista !== 'detalle') E.volverTodos = E.vista;
+  Object.assign(E, extra); E.vista = vista;
+  render(); window.scrollTo(0, 0);
+  if (history.state?.vista !== vista) history.pushState({ vista }, '');
+}
+window.addEventListener('popstate', () => {
+  const atras = { foto: 'inicio', datos: 'foto', guardado: 'inicio', todos: 'inicio', detalle: 'todos', ajustes: 'inicio', estadisticas: 'inicio' };
+  if (E.vista === 'inicio') return;
+  let dest = atras[E.vista] || 'inicio';
+  if (E.vista === 'datos' && E.borrador?.editId) dest = 'detalle';
+  if (E.vista === 'detalle' && E.volverA) dest = E.volverA;
+  if (E.vista === 'todos' && E.volverTodos === 'estadisticas') dest = 'estadisticas';
+  E.vista = dest; render();
+});
+
+/* ---------- Pantallas ---------- */
+function vInicio() {
+  const hoy = hoyISO(), mes = mesISO(hoy);
+  const delMes = E.items.filter((i) => mesISO(i.fecha) === mes);
+  const total = delMes.reduce((a, i) => a + i.monto, 0);
+  const [y, m] = mes.split('-');
+  return `<section class="pantalla">
+    <header class="cab-inicio">
+      <div><div class="sub">${MESES[+m - 1].replace(/^./, (c) => c.toUpperCase())} ${y}</div><h1>Comprobantes</h1></div>
+      <div style="display:flex;gap:6px;flex-shrink:0">
+        <button class="icono-btn" data-acc="sincronizar" aria-label="Sincronizar con la planilla"><span class="${E.enviando || E.trayendo ? 'girando' : ''}" style="display:flex">${IC.sync}</span></button>
+        <button class="icono-btn" data-acc="ir" data-arg="estadisticas" aria-label="Estadísticas">${IC.grafico}</button>
+        <button class="icono-btn" data-acc="ir" data-arg="ajustes" aria-label="Ajustes">${IC.ajustes}</button>
+      </div>
+    </header>
+    ${avisoEstado()}
+    <div class="tarjetas">
+      <div class="tarjeta"><div class="et">Gastado este mes</div><div class="val">${pesosCorto(total)}</div></div>
+      <div class="tarjeta"><div class="et">Comprobantes</div><div class="val">${delMes.length}</div></div>
+    </div>
+    <div class="seccion"><h2>Últimos cargados</h2>${E.items.length ? '<button data-acc="ir" data-arg="todos">Ver todos</button>' : ''}</div>
+    <div class="lista">
+      ${E.items.length ? E.items.slice(0, 6).map(fila).join('') : (cfg.get().url
+        ? `<div class="vacio">Todavía no hay comprobantes en este teléfono.<br>Si ya cargaste antes, traelos de la planilla.<br><br><button class="btn sec" data-acc="traer" style="max-width:300px;margin:0 auto">${E.trayendo ? 'Trayendo…' : 'Traer comprobantes de la planilla'}</button></div>`
+        : '<div class="vacio">Todavía no cargaste ningún comprobante.<br>Tocá el botón de abajo para empezar.</div>')}
+    </div>
+    <div class="pie"><button class="btn prim" data-acc="nuevaFoto">${IC.camara} Cargar comprobante</button></div>
+  </section>`;
+}
+
+function avisoEstado() {
+  const n = pendientes().length;
+  if (!n && (E.borrandos || []).length && E.errorEnvio) return `<div class="aviso ambar">${IC.alerta}<div>No se pudo borrar de la planilla. ${esc(E.errorEnvio)}</div><button class="accion" data-acc="sincronizar">Reintentar</button></div>`;
+  if (!n) return '';
+  const txt = n === 1 ? '1 comprobante' : `${n} comprobantes`;
+  if (!navigator.onLine) return `<div class="aviso ambar">${IC.sinSenal}<div><strong>Sin señal.</strong> ${txt} esperando para enviarse.</div></div>`;
+  if (!cfg.get().url) return `<div class="aviso ambar">${IC.alerta}<div>${txt} sin enviar. Falta configurar la conexión.</div><button class="accion" data-acc="ir" data-arg="ajustes">Configurar</button></div>`;
+  if (E.enviando) return `<div class="aviso verde"><span class="girando" style="display:flex">${IC.sync}</span><div>Enviando ${txt} a la planilla…</div></div>`;
+  if (E.errorEnvio) return `<div class="aviso ambar">${IC.alerta}<div>No se pudo enviar ${txt}. ${esc(E.errorEnvio)}</div><button class="accion" data-acc="sincronizar">Reintentar</button></div>`;
+  return `<div class="aviso ambar">${IC.reloj}<div>${txt} esperando para enviarse.</div><button class="accion" data-acc="sincronizar">Enviar</button></div>`;
+}
+
+function fila(i) {
+  return `<button class="item" data-acc="detalle" data-arg="${esc(i.id)}">
+    <div class="mini" ${i.mini ? `style="background-image:url('${i.mini}')"` : ''}></div>
+    <div class="medio">
+      <div class="t1">${esc(i.lugar)}</div>
+      <div class="t2">${esc(i.tipo)} · ${esc(i.nro)}</div>
+      <div class="rub">${esc(i.rubro)}</div>
+    </div>
+    <div class="der"><div class="monto">${pesosCorto(i.monto)}</div>
+      ${i.estado === 'pendiente' ? '<div class="estado pend">Pendiente</div>' : '<div class="estado ok">Enviado</div>'}</div>
+  </button>`;
+}
+
+function vFoto() {
+  const b = E.borrador;
+  let visor = '<div class="cargando">Preparando la foto…</div>';
+  if (b?.foto) {
+    const url = objUrl(b.usar === 'aclarada' ? b.foto.vistaAclarada : b.foto.vistaOriginal);
+    visor = `<img src="${url}" alt="Foto del comprobante">
+      ${b.usar === 'aclarada' ? `<div class="chip" style="color:#fff">${IC.sol} Aclarada automáticamente</div>` : ''}`;
+  }
+  return `<section class="pantalla oscura">
+    <header class="cab">
+      <button class="icono-btn plano" data-acc="volver" aria-label="Volver">${IC.atras}</button>
+      <div style="flex:1"><div class="sub">Paso 1 de 2</div><div style="font-size:18px;font-weight:700">Revisá la foto</div></div>
+    </header>
+    <div class="visor">${visor}</div>
+    ${b?.foto ? `<div class="segmento" role="group" aria-label="Versión de la foto">
+      <button data-acc="usar" data-arg="original" aria-pressed="${b.usar === 'original'}">Original</button>
+      <button data-acc="usar" data-arg="aclarada" aria-pressed="${b.usar === 'aclarada'}">Aclarada</button>
+    </div>` : ''}
+    ${b?.foto && hayLectorQR() ? `<div style="padding:14px 20px 0">
+      <button class="btn contorno" data-acc="leerQR">${IC.qr} ${b.qrLeido ? 'QR leído ✓' : 'Leer QR de factura electrónica'}</button>
+      <div class="nota-qr">Opcional: completa los datos si el comprobante tiene QR</div></div>` : ''}
+    <div class="pie"><div class="dos">
+      <button class="btn osc" data-acc="nuevaFoto">Sacar de nuevo</button>
+      <button class="btn verde2" data-acc="usarFoto" ${b?.foto ? '' : 'disabled'}>Usar esta foto</button>
+    </div></div>
+  </section>`;
+}
+
+function vDatos() {
+  const b = E.borrador, c = b.campos, err = b.errores || {};
+  const lugares = [...new Set(E.items.map((i) => i.lugar))].slice(0, 50);
+  const mini = b.editId ? b.mini : (b.usar === 'aclarada' ? b.foto.miniAclarada : b.foto.miniOriginal);
+  return `<section class="pantalla">
+    <header class="cab">
+      <button class="icono-btn plano" data-acc="volver" aria-label="Volver">${IC.atras}</button>
+      <div style="flex:1"><div class="sub">${b.editId ? 'Corregir datos' : 'Paso 2 de 2'}</div><div style="font-size:18px;font-weight:700">Datos del comprobante</div></div>
+      <div class="miniatura-cab" style="background-image:url('${mini}')" role="img" aria-label="Miniatura de la foto"></div>
+    </header>
+    <form class="form" id="formDatos" novalidate>
+      <fieldset class="grupo"><legend>Tipo de comprobante</legend>
+        <div class="chips">${TIPOS.map((t) => `<button type="button" class="chip-btn" data-acc="elegir" data-campo="tipo" data-arg="${t}" aria-pressed="${c.tipo === t}">${t}</button>`).join('')}</div>
+        ${err.tipo ? `<div class="error">${err.tipo}</div>` : ''}
+      </fieldset>
+      <div class="campo">
+        <label for="f-lugar">Nombre / lugar</label>
+        <input class="entrada" id="f-lugar" data-campo="lugar" list="lugares" autocomplete="off" autocapitalize="words" value="${esc(c.lugar)}">
+        <datalist id="lugares">${lugares.map((l) => `<option value="${esc(l)}">`).join('')}</datalist>
+        ${err.lugar ? `<div class="error">${err.lugar}</div>` : ''}
+      </div>
+      <div class="fila2">
+        <div class="campo"><label for="f-fecha">Fecha</label>
+          <input class="entrada" id="f-fecha" type="date" data-campo="fecha" max="${hoyISO()}" value="${esc(c.fecha)}">
+          ${err.fecha ? `<div class="error">${err.fecha}</div>` : ''}</div>
+        <div class="campo"><label for="f-nro">Nº de ticket</label>
+          <input class="entrada" id="f-nro" data-campo="nro" autocomplete="off" placeholder="0001-00001234" value="${esc(c.nro)}">
+          ${err.nro ? `<div class="error">${err.nro}</div>` : ''}</div>
+      </div>
+      <div class="campo">
+        <label for="f-monto">Monto total</label>
+        <div class="monto-caja"><span>$</span><input id="f-monto" data-campo="monto" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(c.monto)}"></div>
+        ${err.monto ? `<div class="error">${err.monto}</div>` : ''}
+      </div>
+      <fieldset class="grupo"><legend>Rubro</legend>
+        <div class="rubros">${RUBROS.map((r) => `<button type="button" class="rubro-btn" data-acc="elegir" data-campo="rubro" data-arg="${r}" aria-pressed="${c.rubro === r}">${r}</button>`).join('')}</div>
+        ${err.rubro ? `<div class="error">${err.rubro}</div>` : ''}
+      </fieldset>
+    </form>
+    <div class="pie"><button class="btn prim" data-acc="guardar">${IC.ok} ${b.editId ? 'Guardar cambios' : 'Guardar comprobante'}</button></div>
+  </section>`;
+}
+
+function vGuardado() {
+  const i = E.items.find((x) => x.id === E.ultimoId);
+  if (!i) return vInicio();
+  const n = pendientes().length;
+  let msg, pas;
+  if (i.estado === 'enviado') { msg = 'Ya está en la planilla de Google Sheets, con la foto en Drive.'; pas = `<div class="pastilla verde">${IC.ok.replace('width="22" height="22"', 'width="16" height="16"')} Enviado a la planilla</div>`; }
+  else if (!navigator.onLine) { msg = 'Quedó guardado en el teléfono. Como no hay señal, se va a enviar solo cuando vuelva la conexión.'; pas = `<div class="pastilla ambar">${IC.reloj} Pendiente de envío · ${n} en cola</div>`; }
+  else if (!cfg.get().url) { msg = 'Quedó guardado en el teléfono. Para que llegue a la planilla falta configurar la conexión en Ajustes.'; pas = `<div class="pastilla ambar">${IC.reloj} Pendiente de envío · ${n} en cola</div>`; }
+  else { msg = 'Quedó guardado en el teléfono y se está enviando a la planilla.'; pas = `<div class="pastilla ambar">${IC.reloj} ${E.enviando ? 'Enviando…' : `Pendiente de envío · ${n} en cola`}</div>`; }
+  return `<section class="pantalla">
+    <div class="centro">
+      <div class="circulo-ok">${IC.okGrande}</div>
+      <h1>Comprobante guardado</h1>
+      <p>${msg}</p>
+      ${resumen(i)}
+      ${pas}
+    </div>
+    <div class="pie" style="display:flex;flex-direction:column;gap:10px">
+      <button class="btn prim" data-acc="nuevaFoto">Cargar otro</button>
+      <button class="btn sec" data-acc="ir" data-arg="inicio">Volver al inicio</button>
+    </div>
+  </section>`;
+}
+
+function resumen(i) {
+  return `<div class="resumen">
+    <div class="r"><span>Tipo</span><span>${esc(i.tipo)}</span></div>
+    <div class="r"><span>Lugar</span><span>${esc(i.lugar)}</span></div>
+    <div class="r"><span>Fecha</span><span>${fechaCorta(i.fecha)}</span></div>
+    <div class="r"><span>Nº</span><span>${esc(i.nro)}</span></div>
+    <div class="r"><span>Rubro</span><span>${esc(i.rubro)}</span></div>
+    <div class="r total"><span>Monto</span><span>${pesos(i.monto)}</span></div>
+  </div>`;
+}
+
+function vTodos() {
+  const f = E.filtro;
+  const [y, m] = f.mes.split('-');
+  const q = f.q.trim().toLowerCase();
+  const vis = E.items.filter((i) => mesISO(i.fecha) === f.mes && (f.rubro === 'Todos' || i.rubro === f.rubro) &&
+    (!q || i.lugar.toLowerCase().includes(q) || i.nro.toLowerCase().includes(q)));
+  const grupos = [];
+  vis.forEach((i) => { let g = grupos.find((x) => x.fecha === i.fecha); if (!g) { g = { fecha: i.fecha, items: [], suma: 0 }; grupos.push(g); } g.items.push(i); g.suma += i.monto; });
+  const total = vis.reduce((a, i) => a + i.monto, 0);
+  const nPend = vis.filter((i) => i.estado === 'pendiente').length;
+  const nombreMes = `${MESES[+m - 1].slice(0, 3).replace(/^./, (c) => c.toUpperCase())} ${y}`;
+  return `<section class="pantalla">
+    <header class="cab">
+      <button class="icono-btn plano" data-acc="volver" aria-label="Volver">${IC.atras}</button>
+      <h1>Todos los comprobantes</h1>
+    </header>
+    <div class="barra">
+      <label class="buscador">${IC.lupa}<span style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Buscar</span>
+        <input type="search" id="buscar" placeholder="Buscar lugar o Nº" value="${esc(f.q)}"></label>
+      <div class="mes-sel">
+        <button data-acc="mes" data-arg="-1" aria-label="Mes anterior">${IC.izq}</button>
+        <span>${nombreMes}</span>
+        <button data-acc="mes" data-arg="1" aria-label="Mes siguiente">${IC.der}</button>
+      </div>
+    </div>
+    <div class="filtros">${['Todos', ...RUBROS].map((r) => `<button class="chip-btn" data-acc="filtroRubro" data-arg="${r}" aria-pressed="${f.rubro === r}">${r}</button>`).join('')}</div>
+    <div class="total-banda">
+      <div><div class="et">Total ${f.rubro === 'Todos' ? `de ${MESES[+m - 1]}` : esc(f.rubro.toLowerCase())}</div><div class="val">${pesosCorto(total)}</div></div>
+      <div class="der"><div>${vis.length} comprobante${vis.length === 1 ? '' : 's'}</div>${nPend ? `<div class="pend">${nPend} pendiente${nPend === 1 ? '' : 's'} de envío</div>` : ''}</div>
+    </div>
+    ${grupos.length ? grupos.map((g) => `<div class="dia"><span>${etiquetaDia(g.fecha)}</span><span>${pesosCorto(g.suma)}</span></div>
+      <div class="lista" style="padding-bottom:0">${g.items.map(fila).join('')}</div>`).join('')
+      : '<div class="vacio">No hay comprobantes para mostrar con estos filtros.</div>'}
+    <div style="height:32px"></div>
+  </section>`;
+}
+
+function vDetalle() {
+  const i = E.items.find((x) => x.id === E.detalleId);
+  if (!i) return vTodos();
+  const img = i.vista ? objUrl(i.vista) : i.mini;
+  return `<section class="pantalla">
+    <header class="cab">
+      <button class="icono-btn plano" data-acc="volver" aria-label="Volver">${IC.atras}</button>
+      <h1>${esc(i.lugar)}</h1>
+    </header>
+    ${img ? `<div class="foto-detalle"><img src="${img}" alt="Foto del comprobante"></div>`
+      : `<div class="foto-detalle" style="padding:40px 20px;color:#D7D9D2;font-size:14px;text-align:center">La foto está guardada en Drive.</div>`}
+    <div style="padding:16px 20px;display:flex;flex-direction:column;gap:12px;align-items:flex-start">
+      ${i.estado === 'pendiente'
+        ? `<div class="pastilla ambar">${IC.reloj} Pendiente de envío</div>`
+        : `<div class="pastilla verde">${IC.ok.replace('width="22" height="22"', 'width="16" height="16"')} Enviado el ${fechaCorta(i.enviado.slice(0, 10))}</div>`}
+      ${resumen(i)}
+      ${i.fotoUrl ? `<a href="${esc(i.fotoUrl)}" target="_blank" rel="noopener" style="font-weight:600;padding:8px 0">Ver la foto en Drive</a>` : ''}
+      ${i.estado === 'enviado' ? '<div class="ayuda">Ya está en la planilla. Si hay que corregir algo, editalo en Google Sheets o eliminalo y cargalo de nuevo.</div>' : ''}
+    </div>
+    <div class="pie" style="display:flex;flex-direction:column;gap:10px">
+      ${i.estado === 'pendiente' ? `<button class="btn sec" data-acc="editar" data-arg="${esc(i.id)}">Corregir datos</button>` : ''}
+      <button class="btn peligro" data-acc="eliminar" data-arg="${esc(i.id)}">${i.estado === 'enviado' ? 'Eliminar de la app y de la planilla' : 'Eliminar'}</button>
+    </div>
+  </section>`;
+}
+
+function vAjustes() {
+  const c = cfg.get();
+  return `<section class="pantalla">
+    <header class="cab">
+      <button class="icono-btn plano" data-acc="ir" data-arg="inicio" aria-label="Volver al inicio">${IC.atras}</button>
+      <h1>Ajustes</h1>
+    </header>
+    <div class="form">
+      <p class="ayuda" style="font-size:14px;line-height:1.5;margin:0">Para que los comprobantes lleguen a la planilla, pegá acá la dirección del puente de Apps Script y la clave que pusiste en el código.</p>
+      <div class="campo"><label for="a-url">Dirección del puente (URL)</label>
+        <input class="entrada" id="a-url" type="url" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(c.url || '')}" autocomplete="off"></div>
+      <div class="campo"><label for="a-clave">Clave secreta</label>
+        <input class="entrada" id="a-clave" type="text" name="clave-puente" value="${esc(c.clave || '')}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+        <div class="ayuda">Se muestra a la vista para que puedas revisar que esté igual a la del código.</div></div>
+      <button class="btn sec" data-acc="probar">Probar conexión</button>
+      <button class="btn sec" data-acc="traer">Traer comprobantes de la planilla</button>
+      <div id="diag" hidden style="background:#fff;border:1px solid var(--borde);border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.45"></div>
+      <p class="ayuda">Comprobantes en el teléfono: ${E.items.length} (${pendientes().length} sin enviar) · versión ${VERSION}</p>
+    </div>
+    <div class="pie"><button class="btn prim" data-acc="guardarAjustes">Guardar</button></div>
+  </section>`;
+}
+
+/* ---------- Estadísticas ---------- */
+const COLORES = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2'];
+const COLOR_OTROS = '#9a9c94';
+
+// Agrupa por una clave, ordena de mayor a menor y junta lo que pasa de 7 en "Otros".
+function agrupar(items, clave, nombre) {
+  const m = new Map();
+  items.forEach((i) => {
+    const k = clave(i);
+    const g = m.get(k) || { nombre: nombre(i), total: 0, cant: 0, filtro: k };
+    g.total += i.monto; g.cant++; m.set(k, g);
+  });
+  let lista = [...m.values()].sort((a, b) => b.total - a.total);
+  if (lista.length > 8) {
+    const resto = lista.slice(7);
+    lista = lista.slice(0, 7).concat([{ nombre: `Otros (${resto.length})`, total: resto.reduce((a, g) => a + g.total, 0), cant: resto.reduce((a, g) => a + g.cant, 0), otros: true }]);
+  }
+  return lista.map((g, n) => ({ ...g, color: g.otros ? COLOR_OTROS : COLORES[n] }));
+}
+
+function torta(grupos, total) {
+  const R = 80, r = 52, C = 100;
+  if (!total) return '';
+  if (grupos.length === 1) {
+    return `<circle cx="${C}" cy="${C}" r="${(R + r) / 2}" fill="none" stroke="${grupos[0].color}" stroke-width="${R - r}"/>`;
+  }
+  let a0 = -Math.PI / 2;
+  const pt = (rad, a) => `${(C + rad * Math.cos(a)).toFixed(2)} ${(C + rad * Math.sin(a)).toFixed(2)}`;
+  return grupos.map((g) => {
+    const a1 = a0 + (g.total / total) * Math.PI * 2;
+    const largo = a1 - a0 > Math.PI ? 1 : 0;
+    const d = `M${pt(R, a0)} A${R} ${R} 0 ${largo} 1 ${pt(R, a1)} L${pt(r, a1)} A${r} ${r} 0 ${largo} 0 ${pt(r, a0)}Z`;
+    a0 = a1;
+    return `<path d="${d}" fill="${g.color}" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"><title>${esc(g.nombre)}: ${pesosCorto(g.total)} (${Math.round(g.total / total * 100)}%)</title></path>`;
+  }).join('');
+}
+
+function bloqueTorta(titulo, grupos, total, accion) {
+  return `<section class="tarjeta-graf">
+    <h2>${titulo}</h2>
+    <div class="graf">
+      <svg viewBox="0 0 200 200" role="img" aria-label="${esc(titulo)}: gráfico circular">
+        ${torta(grupos, total)}
+        <text x="100" y="96" text-anchor="middle" class="graf-et">Total</text>
+        <text x="100" y="116" text-anchor="middle" class="graf-val">${pesosCorto(total).replace(/\s/g, ' ')}</text>
+      </svg>
+    </div>
+    <ul class="leyenda">
+      ${grupos.map((g) => `<li><button ${g.otros ? 'disabled' : `data-acc="${accion}" data-arg="${esc(g.filtro)}"`}>
+        <span class="punto" style="background:${g.color}"></span>
+        <span class="ley-nom">${esc(g.nombre)}<small>${g.cant} comprobante${g.cant === 1 ? '' : 's'}</small></span>
+        <span class="ley-val">${pesosCorto(g.total)}<small>${(g.total / total * 100).toFixed(g.total / total < 0.1 ? 1 : 0).replace('.', ',')}%</small></span>
+      </button></li>`).join('')}
+    </ul>
+  </section>`;
+}
+
+const claveLugar = (i) => i.lugar.trim().toLowerCase().replace(/\s+/g, ' ');
+
+function vEstadisticas() {
+  const st = E.est || (E.est = { modo: 'mes', mes: mesISO(hoyISO()) });
+  const [y, m] = st.mes.split('-');
+  const vis = E.items.filter((i) => st.modo === 'mes' ? mesISO(i.fecha) === st.mes : i.fecha.slice(0, 4) === y);
+  const total = vis.reduce((a, i) => a + i.monto, 0);
+  const periodo = st.modo === 'mes' ? `${MESES[+m - 1].slice(0, 3).replace(/^./, (c) => c.toUpperCase())} ${y}` : y;
+  // Para el nombre de cada lugar se usa la forma en que más veces se escribió.
+  const formas = {};
+  vis.forEach((i) => { const k = claveLugar(i); (formas[k] = formas[k] || {})[i.lugar.trim()] = ((formas[k] || {})[i.lugar.trim()] || 0) + 1; });
+  const nombreLugar = (i) => Object.entries(formas[claveLugar(i)]).sort((a, b) => b[1] - a[1])[0][0];
+  return `<section class="pantalla">
+    <header class="cab">
+      <button class="icono-btn plano" data-acc="ir" data-arg="inicio" aria-label="Volver al inicio">${IC.atras}</button>
+      <h1>Estadísticas</h1>
+    </header>
+    <div class="barra">
+      <div class="segmento claro" role="group" aria-label="Período">
+        <button data-acc="estModo" data-arg="mes" aria-pressed="${st.modo === 'mes'}">Mes</button>
+        <button data-acc="estModo" data-arg="anio" aria-pressed="${st.modo === 'anio'}">Año</button>
+      </div>
+      <div class="mes-sel">
+        <button data-acc="estMover" data-arg="-1" aria-label="Período anterior">${IC.izq}</button>
+        <span>${periodo}</span>
+        <button data-acc="estMover" data-arg="1" aria-label="Período siguiente">${IC.der}</button>
+      </div>
+    </div>
+    ${vis.length ? `
+      ${bloqueTorta('Por rubro', agrupar(vis, (i) => i.rubro, (i) => i.rubro), total, 'verRubro')}
+      ${bloqueTorta('Por empresa / lugar', agrupar(vis, claveLugar, nombreLugar), total, 'verLugar')}
+      <p class="ayuda" style="padding:0 22px 28px">Tocá un rubro o un lugar para ver sus comprobantes.</p>`
+      : `<div class="vacio">No hay comprobantes ${st.modo === 'mes' ? 'en este mes' : 'en este año'}.</div>`}
+  </section>`;
+}
+
+function render() {
+  E.urls.forEach((u) => URL.revokeObjectURL(u)); E.urls = [];
+  const v = { inicio: vInicio, foto: vFoto, datos: vDatos, guardado: vGuardado, todos: vTodos, detalle: vDetalle, ajustes: vAjustes, estadisticas: vEstadisticas }[E.vista] || vInicio;
+  $('#app').innerHTML = v();
+}
+
+/* ---------- Acciones ---------- */
+const A = {
+  ir: (el) => ir(el.dataset.arg),
+  volver: () => history.back(),
+
+  nuevaFoto() { const inp = $('#camara'); inp.value = ''; inp.click(); },
+
+  usar(el) { E.borrador.usar = el.dataset.arg; render(); },
+
+  async leerQR() {
+    const b = E.borrador;
+    try {
+      const d = await leerQR(b.foto.canvas);
+      if (!d) { toast('No se encontró un QR de factura electrónica en la foto.'); return; }
+      const c = b.campos;
+      if (d.tipo) c.tipo = d.tipo;
+      if (d.fecha) c.fecha = d.fecha;
+      if (d.nro) c.nro = d.nro;
+      if (d.monto) c.monto = montoTexto(d.monto);
+      b.qrLeido = true;
+      toast(d.moneda && d.moneda !== 'PES' ? 'QR leído. Ojo: el comprobante no está en pesos.' : 'QR leído. Revisá los datos y completá lugar y rubro.');
+      render();
+    } catch (e) { toast('No se pudo leer el QR. Cargá los datos a mano.'); }
+  },
+
+  usarFoto() { ir('datos'); },
+
+  elegir(el) {
+    E.borrador.campos[el.dataset.campo] = el.dataset.arg;
+    if (E.borrador.errores) delete E.borrador.errores[el.dataset.campo];
+    const y = window.scrollY; render(); window.scrollTo(0, y);
+  },
+
+  async guardar() {
+    const b = E.borrador, c = b.campos, err = {};
+    const monto = parseMonto(c.monto);
+    if (!c.tipo) err.tipo = 'Elegí el tipo de comprobante.';
+    if (!c.lugar.trim()) err.lugar = 'Escribí el nombre o lugar.';
+    if (!c.fecha) err.fecha = 'Poné la fecha.';
+    else if (c.fecha > hoyISO()) err.fecha = 'La fecha no puede ser futura.';
+    if (!c.nro.trim()) err.nro = 'Poné el número.';
+    if (isNaN(monto) || monto <= 0) err.monto = 'Poné un monto válido.';
+    if (!c.rubro) err.rubro = 'Elegí un rubro.';
+    b.errores = err;
+    if (Object.keys(err).length) { render(); const p = $('.error'); if (p) p.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
+
+    const nro = c.nro.trim(), lugar = c.lugar.trim();
+    const dup = E.items.find((i) => i.id !== b.editId && i.nro === nro && i.tipo === c.tipo && i.lugar.toLowerCase() === lugar.toLowerCase());
+    if (dup && !confirm(`Ya cargaste un ${dup.tipo} Nº ${dup.nro} de ${dup.lugar} (${pesos(dup.monto)}). ¿Guardarlo igual?`)) return;
+
+    if (b.editId) {
+      const it = await DB.uno(b.editId);
+      Object.assign(it, { tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, rubro: c.rubro });
+      await DB.guardar(it); await recargar();
+      E.borrador = null; toast('Cambios guardados.');
+      history.back(); return;
+    }
+    const ac = b.usar === 'aclarada';
+    const it = {
+      id: uid(), tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, rubro: c.rubro,
+      foto: ac ? b.foto.aclarada : b.foto.original,
+      vista: ac ? b.foto.vistaAclarada : b.foto.vistaOriginal,
+      mini: ac ? b.foto.miniAclarada : b.foto.miniOriginal,
+      estado: 'pendiente', creado: new Date().toISOString()
+    };
+    await DB.guardar(it); await recargar();
+    E.borrador = null;
+    history.replaceState({ vista: 'guardado' }, '');
+    E.ultimoId = it.id; E.vista = 'guardado'; render(); window.scrollTo(0, 0);
+    sincronizar();
+  },
+
+  detalle(el) { E.volverA = E.vista; ir('detalle', { detalleId: el.dataset.arg }); },
+
+  async editar(el) {
+    const i = await DB.uno(el.dataset.arg);
+    E.borrador = { editId: i.id, mini: i.mini, campos: { tipo: i.tipo, lugar: i.lugar, fecha: i.fecha, nro: i.nro, monto: montoTexto(i.monto), rubro: i.rubro } };
+    ir('datos');
+  },
+
+  async eliminar(el) {
+    const it = await DB.uno(el.dataset.arg);
+    if (!it) return;
+    if (it.estado === 'enviado') {
+      if (!confirm(`¿Eliminar ${it.tipo} de ${it.lugar} por ${pesos(it.monto)}?\n\nSe borra de la app y de la planilla. La foto va a la papelera de Drive (se puede recuperar durante 30 días).`)) return;
+      it.estado = 'borrando'; it.foto = null; it.vista = null;
+      await DB.guardar(it); await recargar();
+      toast(navigator.onLine && cfg.get().url ? 'Eliminado. Borrando de la planilla…' : 'Eliminado. Se va a borrar de la planilla cuando haya señal.');
+      history.back(); sincronizar();
+      return;
+    }
+    if (!confirm('¿Eliminar este comprobante? Todavía no se había enviado, así que solo está en el teléfono. No se puede deshacer.')) return;
+    await DB.borrar(it.id); await recargar();
+    toast('Comprobante eliminado.'); history.back();
+  },
+
+  mes(el) {
+    const [y, m] = E.filtro.mes.split('-').map(Number);
+    const d = new Date(y, m - 1 + Number(el.dataset.arg), 1);
+    E.filtro.mes = `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}`; render();
+  },
+  estModo(el) { E.est.modo = el.dataset.arg; render(); },
+  estMover(el) {
+    const [y, m] = E.est.mes.split('-').map(Number);
+    const d = E.est.modo === 'mes' ? new Date(y, m - 1 + Number(el.dataset.arg), 1) : new Date(y + Number(el.dataset.arg), m - 1, 1);
+    E.est.mes = `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}`; render();
+  },
+  verRubro(el) {
+    if (E.est.modo !== 'mes') { toast('Mostrando el mes. Cambiá de mes con las flechas.'); }
+    E.filtro = { mes: E.est.mes, q: '', rubro: el.dataset.arg }; ir('todos');
+  },
+  verLugar(el) {
+    if (E.est.modo !== 'mes') { toast('Mostrando el mes. Cambiá de mes con las flechas.'); }
+    E.filtro = { mes: E.est.mes, q: el.dataset.arg, rubro: 'Todos' }; ir('todos');
+  },
+  filtroRubro(el) {
+    E.filtro.rubro = el.dataset.arg;
+    const x = $('.filtros').scrollLeft; render(); $('.filtros').scrollLeft = x;
+  },
+
+  sincronizar: () => sincronizar(true),
+  traer: () => traerPlanilla(true),
+
+  guardarAjustes() {
+    cfg.set({ url: limpiarUrl($('#a-url').value), clave: $('#a-clave').value.trim() });
+    toast('Ajustes guardados.'); E.errorEnvio = ''; ir('inicio'); sincronizar();
+  },
+
+  async probar() {
+    const url = limpiarUrl($('#a-url').value), clave = $('#a-clave').value.trim();
+    $('#a-url').value = url;
+    const diag = (html) => { const d = $('#diag'); d.innerHTML = html; d.hidden = false; };
+    if (!/^https:\/\/script\.google\.com\//.test(url)) { diag('❌ La dirección tiene que empezar con <b>https://script.google.com/</b>'); return; }
+    if (!/\/exec$/.test(url)) { diag('❌ La dirección tiene que terminar en <b>/exec</b>. Copiala de nuevo desde Implementar → Gestionar implementaciones.'); return; }
+    if (!navigator.onLine) { diag('Sin señal. Probá cuando haya conexión.'); return; }
+    diag('Probando…');
+    let post, get;
+    try {
+      const r = await enviarAlPuente(url, { accion: 'ping', clave });
+      if (r.ok) { diag('✅ <b>Conexión correcta con la planilla.</b> Tocá Guardar.'); return; }
+      post = r.error === 'clave' ? `La clave no coincide con la del código del puente.${r.largoEsperado != null ? ` La app mandó ${r.largoRecibido} caracteres y el puente espera ${r.largoEsperado}.` : ' (Puente viejo: pegá el código nuevo y publicá una nueva versión.)'}` : 'El puente respondió: ' + r.error;
+      diag('❌ ' + esc(post)); return;
+    } catch (e) { post = e.message; }
+    try {
+      const g = await fetch(url, { redirect: 'follow' });
+      get = 'HTTP ' + g.status + ' · ' + resumenHtml(await g.text()).slice(0, 120);
+    } catch (e) { get = 'falló (' + e.message + ')'; }
+    diag(`❌ <b>No se pudo conectar.</b> Sacale una captura a este recuadro y mandala.<br><br>
+      <b>Envío:</b> ${esc(post)}<br><b>Prueba simple:</b> ${esc(get)}<br><b>Dirección:</b> <span style="word-break:break-all">${esc(url)}</span><br><b>App:</b> ${VERSION} · ${esc(navigator.userAgent.replace(/^.*?\(|\).*$/g, ''))}`);
+  }
+};
+
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-acc]');
+  if (!el) return;
+  ev.preventDefault();
+  const fn = A[el.dataset.acc];
+  if (fn) fn(el);
+});
+document.addEventListener('input', (ev) => {
+  const t = ev.target;
+  if (t.dataset.campo && E.borrador) {
+    E.borrador.campos[t.dataset.campo] = t.value;
+    if (E.borrador.errores?.[t.dataset.campo]) { delete E.borrador.errores[t.dataset.campo]; const e = t.closest('.campo')?.querySelector('.error'); if (e) e.remove(); }
+  }
+  if (t.id === 'buscar') {
+    E.filtro.q = t.value;
+    const pos = t.selectionStart; render(); const n = $('#buscar'); n.focus(); n.setSelectionRange(pos, pos);
+  }
+});
+document.addEventListener('focusout', (ev) => {
+  const t = ev.target;
+  if (t.dataset?.campo === 'monto' && E.borrador) {
+    const n = parseMonto(t.value);
+    if (!isNaN(n)) { t.value = montoTexto(n); E.borrador.campos.monto = t.value; }
+  }
+});
+
+$('#camara').addEventListener('change', async (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  const campos = E.borrador?.campos && !E.borrador.editId ? E.borrador.campos : { tipo: '', lugar: '', fecha: hoyISO(), nro: '', monto: '', rubro: '' };
+  E.borrador = { usar: 'aclarada', foto: null, campos };
+  if (E.vista !== 'foto') ir('foto'); else render();
+  try {
+    E.borrador.foto = await procesarFoto(file);
+  } catch (e) {
+    toast('No se pudo abrir la foto. Probá sacarla de nuevo.');
+  }
+  if (E.vista === 'foto') render();
+});
+
+/* ---------- Envío a Google Sheets ---------- */
+// Saca caracteres invisibles o espacios que se pegan al copiar desde WhatsApp,
+// y el "/u/1" que agrega Google cuando hay varias cuentas abiertas.
+function limpiarUrl(s) {
+  return String(s || '').replace(/[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]/g, '')
+    .replace(/\/u\/\d+\//, '/').replace(/[.,;)]+$/, '');
+}
+
+async function enviarAlPuente(url, datos) {
+  let r;
+  try {
+    r = await fetch(url, { method: 'POST', body: JSON.stringify(datos), redirect: 'follow' });
+  } catch (e) {
+    throw new Error('El navegador no pudo conectarse (' + (e && e.message || e) + ')');
+  }
+  const txt = await r.text();
+  if (!r.ok) throw new Error('Google respondió HTTP ' + r.status + ': ' + resumenHtml(txt));
+  try { return JSON.parse(txt); } catch (e) { throw new Error('Respuesta inesperada: ' + resumenHtml(txt)); }
+}
+
+function resumenHtml(txt) {
+  const t = /<title>([^<]*)<\/title>/i.exec(txt);
+  const cuerpo = txt.replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return ((t ? t[1].trim() + ' · ' : '') + cuerpo).slice(0, 220);
+}
+
+const aBase64 = (blob) => new Promise((ok, mal) => {
+  const fr = new FileReader();
+  fr.onload = () => ok(String(fr.result).split(',')[1]);
+  fr.onerror = mal; fr.readAsDataURL(blob);
+});
+
+function errorDelPuente(r) {
+  if (r.error === 'clave') return 'La clave no coincide (revisá Ajustes).';
+  if (r.error === 'Acción desconocida') return 'Hay que actualizar el código del puente en la planilla.';
+  return r.error || 'Error del puente.';
+}
+
+async function sincronizar(manual = false) {
+  if (E.enviando) return;
+  const c = cfg.get();
+  const pend = pendientes();
+  const borr = E.borrandos || [];
+  if (!pend.length && !borr.length) { if (manual) await traerPlanilla(true); return; }
+  if (!c.url) { if (manual) toast('Falta configurar la conexión en Ajustes.'); return; }
+  if (!navigator.onLine) { if (manual) toast('Sin señal. Se va a enviar cuando vuelva la conexión.'); return; }
+  E.enviando = true; E.errorEnvio = ''; refrescar();
+  let enviados = 0, borrados = 0;
+  for (const b of borr) {
+    try {
+      const r = await enviarAlPuente(c.url, { accion: 'borrar', clave: c.clave, id: b.id });
+      if (!r.ok) { E.errorEnvio = errorDelPuente(r); break; }
+      await DB.borrar(b.id); borrados++;
+    } catch (e) {
+      E.errorEnvio = navigator.onLine ? 'Revisá la conexión o la dirección del puente.' : '';
+      break;
+    }
+  }
+  for (const p of (E.errorEnvio ? [] : pend).sort((a, b) => a.creado.localeCompare(b.creado))) {
+    try {
+      const it = await DB.uno(p.id);
+      if (!it || it.estado !== 'pendiente') continue;
+      const r = await enviarAlPuente(c.url, {
+        accion: 'guardar', clave: c.clave, id: it.id, tipo: it.tipo, lugar: it.lugar, fecha: it.fecha,
+        nro: it.nro, monto: it.monto, rubro: it.rubro, creado: it.creado, foto: await aBase64(it.foto)
+      });
+      if (!r.ok) { E.errorEnvio = errorDelPuente(r); break; }
+      // Si lo borraron mientras se enviaba, se borra también de la planilla.
+      if (!(await DB.uno(it.id))) { await enviarAlPuente(c.url, { accion: 'borrar', clave: c.clave, id: it.id }); continue; }
+      it.estado = 'enviado'; it.enviado = new Date().toISOString(); it.fotoUrl = r.fotoUrl || ''; it.foto = null;
+      await DB.guardar(it); enviados++;
+    } catch (e) {
+      E.errorEnvio = navigator.onLine ? 'Revisá la conexión o la dirección del puente.' : '';
+      break;
+    }
+  }
+  E.enviando = false;
+  await recargar(); refrescar();
+  if (borrados && !enviados) toast(borrados === 1 ? 'Comprobante borrado de la planilla.' : `${borrados} comprobantes borrados de la planilla.`);
+  if (enviados && (manual || E.vista === 'inicio')) toast(enviados === 1 ? '1 comprobante enviado a la planilla.' : `${enviados} comprobantes enviados a la planilla.`);
+  if (manual && !E.errorEnvio) await traerPlanilla(!enviados && !borrados);
+}
+
+// Trae los comprobantes de la planilla y deja la app igual a lo que hay ahí:
+// agrega los que faltan, actualiza los que se corrigieron en Sheets y quita
+// los que se borraron de Sheets. Los pendientes del teléfono no se tocan.
+async function traerPlanilla(avisar = true) {
+  const c = cfg.get();
+  if (!c.url) { if (avisar) toast('Falta configurar la conexión en Ajustes.'); return; }
+  if (!navigator.onLine) { if (avisar) toast('Sin señal. Probá cuando haya conexión.'); return; }
+  if (E.enviando || E.trayendo) return;
+  E.trayendo = true; refrescar();
+  try {
+    const r = await enviarAlPuente(c.url, { accion: 'listar', clave: c.clave });
+    if (!r.ok) { toast(errorDelPuente(r)); return; }
+    const remotos = new Map(r.items.map((x) => [x.id, x]));
+    const locales = await DB.todos();
+    const idsLocales = new Set(locales.map((x) => x.id));
+    let nuevos = 0, cambiados = 0, quitados = 0;
+    for (const it of locales) {
+      if (it.estado !== 'enviado') continue;
+      const rem = remotos.get(it.id);
+      if (!rem) { await DB.borrar(it.id); quitados++; continue; }
+      const campos = ['fecha', 'tipo', 'lugar', 'nro', 'monto', 'rubro'];
+      if (campos.some((k) => it[k] !== rem[k]) || (rem.fotoUrl && it.fotoUrl !== rem.fotoUrl)) {
+        campos.forEach((k) => { it[k] = rem[k]; });
+        if (rem.fotoUrl) it.fotoUrl = rem.fotoUrl;
+        await DB.guardar(it); cambiados++;
+      }
+    }
+    for (const rem of r.items) {
+      if (idsLocales.has(rem.id)) continue;
+      const cuando = rem.cargado || new Date().toISOString();
+      await DB.guardar({ ...rem, mini: '', foto: null, vista: null, estado: 'enviado', creado: cuando, enviado: cuando });
+      nuevos++;
+    }
+    await recargar();
+    if (avisar || nuevos || cambiados || quitados) {
+      const partes = [];
+      if (nuevos) partes.push(`${nuevos} traído${nuevos === 1 ? '' : 's'}`);
+      if (cambiados) partes.push(`${cambiados} actualizado${cambiados === 1 ? '' : 's'}`);
+      if (quitados) partes.push(`${quitados} quitado${quitados === 1 ? '' : 's'} (ya no estaba${quitados === 1 ? '' : 'n'} en la planilla)`);
+      toast(partes.length ? 'Planilla: ' + partes.join(', ') + '.' : 'Todo al día con la planilla.');
+    }
+  } catch (e) {
+    if (avisar) toast('No se pudo leer la planilla. Revisá la conexión.');
+  } finally {
+    E.trayendo = false; refrescar();
+  }
+}
+
+// Re-dibuja solo las pantallas que muestran el estado de envío.
+function refrescar() {
+  if (['inicio', 'guardado', 'todos', 'detalle'].includes(E.vista)) {
+    const y = window.scrollY;
+    const f = document.activeElement?.id;
+    if (f === 'buscar') return;
+    render(); window.scrollTo(0, y);
+  }
+}
+
+window.addEventListener('online', () => { refrescar(); sincronizar(); });
+window.addEventListener('offline', refrescar);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sincronizar(); });
+setInterval(() => sincronizar(), 60000);
+
+/* ---------- Arranque ---------- */
+(async function iniciar() {
+  try {
+    await DB.abrir(); await recargar();
+    if (navigator.storage?.persist) navigator.storage.persist();
+  } catch (e) {
+    $('#app').innerHTML = '<div class="vacio">No se pudo abrir el almacenamiento del teléfono. Cerrá y volvé a abrir la app.</div>';
+    return;
+  }
+  history.replaceState({ vista: 'inicio' }, '');
+  render();
+  await sincronizar();
+  if (!E.items.length && !pendientes().length) traerPlanilla(false);
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+})();
