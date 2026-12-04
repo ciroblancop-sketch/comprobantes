@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general'];
@@ -213,6 +213,9 @@ async function buscarQR(fuente, { rapido = false } = {}) {
   return textos;
 }
 
+// Nº de ticket: solo los últimos 4 dígitos (se completa con ceros a la izquierda).
+const ultimos4 = (v) => { const d = String(v ?? '').replace(/\D/g, ''); return d ? d.slice(-4).padStart(4, '0') : ''; };
+
 function interpretarQR(texto) {
   try {
     const m = /[?&]p=([^&#\s]+)/i.exec(texto);
@@ -226,7 +229,7 @@ function interpretarQR(texto) {
     return {
       tipo: TIPO_CMP[Number(j.tipocmp)] || null,
       fecha: /^\d{4}-\d{2}-\d{2}$/.test(fecha) ? fecha : null,
-      nro: j.ptovta && j.nrocmp ? `${pad(j.ptovta, 4)}-${pad(j.nrocmp, 8)}` : null,
+      nro: j.nrocmp ? ultimos4(j.nrocmp) : null,
       monto: Number(j.importe) || null,
       moneda: j.moneda
     };
@@ -432,8 +435,8 @@ function vDatos() {
         <div class="campo"><label for="f-fecha">Fecha</label>
           <input class="entrada" id="f-fecha" type="date" data-campo="fecha" max="${hoyISO()}" value="${esc(c.fecha)}">
           ${err.fecha ? `<div class="error">${err.fecha}</div>` : ''}</div>
-        <div class="campo"><label for="f-nro">Nº de ticket</label>
-          <input class="entrada" id="f-nro" data-campo="nro" autocomplete="off" placeholder="0001-00001234" value="${esc(c.nro)}">
+        <div class="campo"><label for="f-nro">Nº (últimos 4)</label>
+          <input class="entrada" id="f-nro" data-campo="nro" autocomplete="off" inputmode="numeric" placeholder="1234" value="${esc(c.nro)}">
           ${err.nro ? `<div class="error">${err.nro}</div>` : ''}</div>
       </div>
       <div class="campo">
@@ -707,13 +710,13 @@ const A = {
     if (!c.lugar.trim()) err.lugar = 'Escribí el nombre o lugar.';
     if (!c.fecha) err.fecha = 'Poné la fecha.';
     else if (c.fecha > hoyISO()) err.fecha = 'La fecha no puede ser futura.';
-    if (!c.nro.trim()) err.nro = 'Poné el número.';
+    if (!/^\d{1,4}$/.test(c.nro.trim())) err.nro = 'Poné los últimos 4 números.';
     if (isNaN(monto) || monto <= 0) err.monto = 'Poné un monto válido.';
     if (!c.rubro) err.rubro = 'Elegí un rubro.';
     b.errores = err;
     if (Object.keys(err).length) { render(); const p = $('.error'); if (p) p.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
 
-    const nro = c.nro.trim(), lugar = c.lugar.trim();
+    const nro = ultimos4(c.nro), lugar = c.lugar.trim();
     const dup = E.items.find((i) => i.id !== b.editId && i.nro === nro && i.tipo === c.tipo && i.lugar.toLowerCase() === lugar.toLowerCase());
     if (dup && !confirm(`Ya cargaste un ${dup.tipo} Nº ${dup.nro} de ${dup.lugar} (${pesos(dup.monto)}). ¿Guardarlo igual?`)) return;
 
@@ -743,7 +746,7 @@ const A = {
 
   async editar(el) {
     const i = await DB.uno(el.dataset.arg);
-    E.borrador = { editId: i.id, mini: i.mini, campos: { tipo: i.tipo, lugar: i.lugar, fecha: i.fecha, nro: i.nro, monto: montoTexto(i.monto), rubro: i.rubro } };
+    E.borrador = { editId: i.id, mini: i.mini, campos: { tipo: i.tipo, lugar: i.lugar, fecha: i.fecha, nro: ultimos4(i.nro), monto: montoTexto(i.monto), rubro: i.rubro } };
     ir('datos');
   },
 
@@ -828,6 +831,10 @@ document.addEventListener('click', (ev) => {
 });
 document.addEventListener('input', (ev) => {
   const t = ev.target;
+  if (t.dataset.campo === 'nro') {
+    const limpio = t.value.replace(/\D/g, '').slice(-4);
+    if (limpio !== t.value) t.value = limpio;
+  }
   if (t.dataset.campo && E.borrador) {
     E.borrador.campos[t.dataset.campo] = t.value;
     if (E.borrador.errores?.[t.dataset.campo]) { delete E.borrador.errores[t.dataset.campo]; const e = t.closest('.campo')?.querySelector('.error'); if (e) e.remove(); }
