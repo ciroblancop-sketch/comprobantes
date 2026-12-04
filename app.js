@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general'];
@@ -1025,5 +1025,7 @@ setInterval(() => sincronizar(), 60000);
   render();
   await sincronizar();
   if (!E.items.length && !pendientes().length) traerPlanilla(false);
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
+  }
 })();
