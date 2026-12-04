@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general'];
@@ -156,45 +156,138 @@ const miniatura = (c, max = 160) => aCanvas(c, max).toDataURL('image/jpeg', 0.6)
 async function procesarFoto(file) {
   const img = await cargarImagen(file);
   const base = aCanvas(img, 1600);
+  const fuente = aCanvas(img, 3000); // en alta resolución, solo para buscar el QR
   if (img.close) img.close();
   const mejor = aclarar(base);
   return {
     original: await aBlob(base), aclarada: await aBlob(mejor),
     vistaOriginal: await aBlob(aCanvas(base, 800), 0.75), vistaAclarada: await aBlob(aCanvas(mejor, 800), 0.75),
     miniOriginal: miniatura(base), miniAclarada: miniatura(mejor),
-    canvas: mejor
+    canvas: mejor, fuente
   };
 }
 
 /* ---------- QR de factura electrónica (ARCA/AFIP) ---------- */
-const hayLectorQR = () => 'BarcodeDetector' in window;
-const TIPO_CMP = { 1: 'Factura A', 6: 'Factura B', 11: 'Factura C' };
+// Tipos de comprobante de ARCA que corresponden a las opciones de la app.
+const TIPO_CMP = { 1: 'Factura A', 81: 'Factura A', 6: 'Factura B', 82: 'Factura B', 11: 'Factura C', 111: 'Factura C', 83: 'Ticket', 4: 'Recibo', 9: 'Recibo', 15: 'Recibo' };
+const hayDetectorNativo = () => 'BarcodeDetector' in window;
 
-async function leerQR(canvas) {
-  const det = new BarcodeDetector({ formats: ['qr_code'] });
-  const cods = await det.detect(canvas);
-  for (const cod of cods) {
-    const datos = interpretarQR(cod.rawValue);
-    if (datos) return datos;
+let jsQRCarga = null;
+function cargarJsQR() {
+  if (window.jsQR) return Promise.resolve(window.jsQR);
+  if (!jsQRCarga) {
+    jsQRCarga = new Promise((ok, mal) => {
+      const sc = document.createElement('script');
+      sc.src = 'vendor/jsQR.min.js';
+      sc.onload = () => ok(window.jsQR); sc.onerror = () => { jsQRCarga = null; mal(new Error('jsQR')); };
+      document.head.appendChild(sc);
+    });
   }
-  return null;
+  return jsQRCarga;
+}
+
+// Busca QR en una imagen (canvas/bitmap/video). Devuelve los textos encontrados.
+async function buscarQR(fuente, { rapido = false } = {}) {
+  const textos = [];
+  if (hayDetectorNativo()) {
+    try {
+      const det = new BarcodeDetector({ formats: ['qr_code'] });
+      (await det.detect(fuente)).forEach((c) => textos.push(c.rawValue));
+      if (textos.length || rapido === 'nativo') return textos;
+    } catch (e) { /* sigue con jsQR */ }
+  }
+  const jsQR = await cargarJsQR();
+  const w = fuente.videoWidth || fuente.width, h = fuente.videoHeight || fuente.height;
+  // Regiones a revisar: toda la imagen achicada y, si no aparece, recortes en detalle.
+  const regiones = rapido
+    ? [[0.15, 0.15, 0.7, 0.7, 900]]
+    : [[0, 0, 1, 1, 1400], [0, 0, 0.6, 0.6, 1400], [0.4, 0, 0.6, 0.6, 1400], [0, 0.4, 0.6, 0.6, 1400], [0.4, 0.4, 0.6, 0.6, 1400], [0.2, 0.2, 0.6, 0.6, 1400]];
+  const c = document.createElement('canvas'), ctx = c.getContext('2d', { willReadFrequently: true });
+  for (const [rx, ry, rw, rh, max] of regiones) {
+    const sw = w * rw, sh = h * rh, k = Math.min(1, max / Math.max(sw, sh));
+    c.width = Math.round(sw * k); c.height = Math.round(sh * k);
+    ctx.drawImage(fuente, w * rx, h * ry, sw, sh, 0, 0, c.width, c.height);
+    const res = jsQR(ctx.getImageData(0, 0, c.width, c.height).data, c.width, c.height, { inversionAttempts: 'dontInvert' });
+    if (res && res.data) { textos.push(res.data); break; }
+  }
+  return textos;
 }
 
 function interpretarQR(texto) {
   try {
-    const m = /[?&]p=([^&]+)/.exec(texto);
+    const m = /[?&]p=([^&#\s]+)/i.exec(texto);
     if (!m) return null;
-    let b = decodeURIComponent(m[1]).replace(/-/g, '+').replace(/_/g, '/');
+    let b = decodeURIComponent(m[1]).replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
     while (b.length % 4) b += '=';
-    const j = JSON.parse(decodeURIComponent(escape(atob(b))));
+    const crudo = JSON.parse(decodeURIComponent(escape(atob(b))));
+    const j = {}; Object.keys(crudo).forEach((k) => { j[k.toLowerCase()] = crudo[k]; });
+    let fecha = String(j.fecha || '');
+    if (/^\d{8}$/.test(fecha)) fecha = `${fecha.slice(0, 4)}-${fecha.slice(4, 6)}-${fecha.slice(6, 8)}`;
     return {
-      tipo: TIPO_CMP[j.tipoCmp] || null,
-      fecha: /^\d{4}-\d{2}-\d{2}$/.test(j.fecha) ? j.fecha : null,
-      nro: j.ptoVta && j.nroCmp ? `${pad(j.ptoVta, 4)}-${pad(j.nroCmp, 8)}` : null,
+      tipo: TIPO_CMP[Number(j.tipocmp)] || null,
+      fecha: /^\d{4}-\d{2}-\d{2}$/.test(fecha) ? fecha : null,
+      nro: j.ptovta && j.nrocmp ? `${pad(j.ptovta, 4)}-${pad(j.nrocmp, 8)}` : null,
       monto: Number(j.importe) || null,
       moneda: j.moneda
     };
   } catch (e) { return null; }
+}
+
+// Lector en vivo con la cámara: más confiable que buscar el QR en la foto entera.
+const Escaner = {
+  stream: null, activo: false,
+  async abrir() {
+    const capa = document.createElement('div');
+    capa.id = 'escaner';
+    capa.innerHTML = `<video playsinline muted autoplay></video>
+      <div class="marco" aria-hidden="true"></div>
+      <div class="esc-txt" role="status">Acercá el celular al código QR de la factura</div>
+      <button class="btn osc esc-cerrar" data-acc="cerrarEscaner">Cancelar</button>`;
+    document.body.appendChild(capa);
+    const video = capa.querySelector('video');
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    } catch (e) {
+      this.cerrar();
+      toast('No se pudo abrir la cámara. Revisá que la app tenga permiso de cámara.');
+      return;
+    }
+    video.srcObject = this.stream;
+    await video.play().catch(() => {});
+    this.activo = true;
+    const inicio = Date.now();
+    let aviso = false, visto = '';
+    while (this.activo) {
+      if (video.readyState >= 2) {
+        const textos = await buscarQR(video, { rapido: hayDetectorNativo() ? 'nativo' : true }).catch(() => []);
+        for (const t of textos) {
+          const d = interpretarQR(t);
+          if (d) { this.cerrar(); aplicarQR(d); return; }
+          visto = t;
+        }
+        if (visto && !aviso) { aviso = true; capa.querySelector('.esc-txt').textContent = 'Ese QR no es de factura electrónica de ARCA. Probá con otro o cancelá.'; }
+        if (!visto && !aviso && Date.now() - inicio > 12000) { aviso = true; capa.querySelector('.esc-txt').textContent = 'Acercate más y con buena luz, que el QR ocupe el recuadro.'; }
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  },
+  cerrar() {
+    this.activo = false;
+    if (this.stream) { this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; }
+    const c = document.getElementById('escaner'); if (c) c.remove();
+  }
+};
+
+function aplicarQR(d) {
+  const b = E.borrador; if (!b) return;
+  const c = b.campos;
+  if (d.tipo) c.tipo = d.tipo;
+  if (d.fecha) c.fecha = d.fecha;
+  if (d.nro) c.nro = d.nro;
+  if (d.monto) c.monto = montoTexto(d.monto);
+  b.qrLeido = true;
+  toast(d.moneda && d.moneda !== 'PES' ? 'QR leído. Ojo: el comprobante no está en pesos.' : 'QR leído. Revisá los datos y completá lugar y rubro.');
+  render();
 }
 
 /* ---------- Estado de la app ---------- */
@@ -221,6 +314,7 @@ function ir(vista, extra = {}) {
   if (history.state?.vista !== vista) history.pushState({ vista }, '');
 }
 window.addEventListener('popstate', () => {
+  if (document.getElementById('escaner')) { Escaner.cerrar(); history.pushState({ vista: E.vista }, ''); return; }
   const atras = { foto: 'inicio', datos: 'foto', guardado: 'inicio', todos: 'inicio', detalle: 'todos', ajustes: 'inicio', estadisticas: 'inicio' };
   if (E.vista === 'inicio') return;
   let dest = atras[E.vista] || 'inicio';
@@ -303,7 +397,7 @@ function vFoto() {
       <button data-acc="usar" data-arg="original" aria-pressed="${b.usar === 'original'}">Original</button>
       <button data-acc="usar" data-arg="aclarada" aria-pressed="${b.usar === 'aclarada'}">Aclarada</button>
     </div>` : ''}
-    ${b?.foto && hayLectorQR() ? `<div style="padding:14px 20px 0">
+    ${b?.foto ? `<div style="padding:14px 20px 0">
       <button class="btn contorno" data-acc="leerQR">${IC.qr} ${b.qrLeido ? 'QR leído ✓' : 'Leer QR de factura electrónica'}</button>
       <div class="nota-qr">Opcional: completa los datos si el comprobante tiene QR</div></div>` : ''}
     <div class="pie"><div class="dos">
@@ -587,19 +681,16 @@ const A = {
 
   async leerQR() {
     const b = E.borrador;
+    toast('Buscando el QR en la foto…');
     try {
-      const d = await leerQR(b.foto.canvas);
-      if (!d) { toast('No se encontró un QR de factura electrónica en la foto.'); return; }
-      const c = b.campos;
-      if (d.tipo) c.tipo = d.tipo;
-      if (d.fecha) c.fecha = d.fecha;
-      if (d.nro) c.nro = d.nro;
-      if (d.monto) c.monto = montoTexto(d.monto);
-      b.qrLeido = true;
-      toast(d.moneda && d.moneda !== 'PES' ? 'QR leído. Ojo: el comprobante no está en pesos.' : 'QR leído. Revisá los datos y completá lugar y rubro.');
-      render();
-    } catch (e) { toast('No se pudo leer el QR. Cargá los datos a mano.'); }
+      const textos = await buscarQR(b.foto.fuente);
+      for (const t of textos) { const d = interpretarQR(t); if (d) { aplicarQR(d); return; } }
+    } catch (e) { /* sigue con la cámara */ }
+    // No apareció en la foto: se abre la cámara para enfocar solo el QR.
+    Escaner.abrir();
   },
+
+  cerrarEscaner() { Escaner.cerrar(); },
 
   usarFoto() { ir('datos'); },
 

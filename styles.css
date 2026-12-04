@@ -169,3 +169,10 @@ a { color: var(--verde); }
 .ley-nom { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .ley-nom small, .ley-val small { display: block; font-size: 12px; font-weight: 400; color: var(--gris); margin-top: 2px; }
 .ley-val { text-align: right; font-size: 15px; font-weight: 700; flex-shrink: 0; }
+
+/* Lector de QR en vivo */
+#escaner { position: fixed; inset: 0; background: #000; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+#escaner video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+#escaner .marco { position: relative; width: min(70vw, 300px); aspect-ratio: 1; border: 3px solid #fff; border-radius: 18px; box-shadow: 0 0 0 100vmax rgba(0,0,0,.45); }
+#escaner .esc-txt { position: relative; margin-top: 24px; color: #fff; font-size: 16px; font-weight: 600; text-align: center; padding: 0 32px; text-shadow: 0 1px 3px rgba(0,0,0,.6); }
+#escaner .esc-cerrar { position: absolute; left: 20px; right: 20px; bottom: max(24px, env(safe-area-inset-bottom)); width: auto; }
