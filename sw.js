@@ -1,5 +1,5 @@
 // Guarda la app en el teléfono para que abra sin señal.
-const CACHE = 'comprobantes-v9';
+const CACHE = 'comprobantes-v10';
 const ARCHIVOS = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'vendor/jsQR.min.js'];
 
 self.addEventListener('install', (e) => {

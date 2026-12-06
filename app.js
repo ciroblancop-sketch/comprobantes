@@ -3,10 +3,13 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.5.1';
+const VERSION = '1.6.0';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
-  'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general'];
+  'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios', 'Otros'];
+// "Otros" se guarda con su detalle, por ejemplo "Otros: Semillas".
+const esOtros = (r) => /^Otros(:|$)/.test(r || '');
+const detalleOtros = (r) => String(r || '').replace(/^Otros:?\s*/, '');
 const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
 const DIAS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
 
@@ -447,6 +450,12 @@ function vDatos() {
       <fieldset class="grupo"><legend>Rubro</legend>
         <div class="rubros">${RUBROS.map((r) => `<button type="button" class="rubro-btn" data-acc="elegir" data-campo="rubro" data-arg="${r}" aria-pressed="${c.rubro === r}">${r}</button>`).join('')}</div>
         ${err.rubro ? `<div class="error">${err.rubro}</div>` : ''}
+        ${c.rubro === 'Otros' ? `<div class="campo" style="margin-top:12px">
+          <label for="f-otro">¿Qué tipo de gasto es?</label>
+          <input class="entrada" id="f-otro" data-campo="rubroOtro" list="otros" autocomplete="off" autocapitalize="sentences" placeholder="Ej.: Semillas" value="${esc(c.rubroOtro || '')}">
+          <datalist id="otros">${[...new Set(E.items.filter((i) => esOtros(i.rubro)).map((i) => detalleOtros(i.rubro)).filter(Boolean))].map((o) => `<option value="${esc(o)}">`).join('')}</datalist>
+          ${err.rubroOtro ? `<div class="error">${err.rubroOtro}</div>` : ''}
+        </div>` : ''}
       </fieldset>
     </form>
     <div class="pie"><button class="btn prim" data-acc="guardar">${IC.ok} ${b.editId ? 'Guardar cambios' : 'Guardar comprobante'}</button></div>
@@ -492,7 +501,7 @@ function vTodos() {
   const f = E.filtro;
   const [y, m] = f.mes.split('-');
   const q = f.q.trim().toLowerCase();
-  const vis = E.items.filter((i) => mesISO(i.fecha) === f.mes && (f.rubro === 'Todos' || i.rubro === f.rubro) &&
+  const vis = E.items.filter((i) => mesISO(i.fecha) === f.mes && (f.rubro === 'Todos' || i.rubro === f.rubro || (f.rubro === 'Otros' && esOtros(i.rubro))) &&
     (!q || i.lugar.toLowerCase().includes(q) || i.nro.toLowerCase().includes(q)));
   const grupos = [];
   vis.forEach((i) => { let g = grupos.find((x) => x.fecha === i.fecha); if (!g) { g = { fecha: i.fecha, items: [], suma: 0 }; grupos.push(g); } g.items.push(i); g.suma += i.monto; });
@@ -701,6 +710,7 @@ const A = {
     E.borrador.campos[el.dataset.campo] = el.dataset.arg;
     if (E.borrador.errores) delete E.borrador.errores[el.dataset.campo];
     const y = window.scrollY; render(); window.scrollTo(0, y);
+    if (el.dataset.campo === 'rubro' && el.dataset.arg === 'Otros') { const o = $('#f-otro'); if (o && !o.value) o.focus(); }
   },
 
   async guardar() {
@@ -713,6 +723,8 @@ const A = {
     if (!/^\d{1,4}$/.test(c.nro.trim())) err.nro = 'Poné los últimos 4 números.';
     if (isNaN(monto) || monto <= 0) err.monto = 'Poné un monto válido.';
     if (!c.rubro) err.rubro = 'Elegí un rubro.';
+    else if (c.rubro === 'Otros' && !(c.rubroOtro || '').trim()) err.rubroOtro = 'Escribí qué tipo de gasto es.';
+    const rubro = c.rubro === 'Otros' ? `Otros: ${(c.rubroOtro || '').trim().replace(/^./, (x) => x.toUpperCase())}` : c.rubro;
     b.errores = err;
     if (Object.keys(err).length) { render(); const p = $('.error'); if (p) p.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
 
@@ -722,14 +734,14 @@ const A = {
 
     if (b.editId) {
       const it = await DB.uno(b.editId);
-      Object.assign(it, { tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, rubro: c.rubro });
+      Object.assign(it, { tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, rubro });
       await DB.guardar(it); await recargar();
       E.borrador = null; toast('Cambios guardados.');
       history.back(); return;
     }
     const ac = b.usar === 'aclarada';
     const it = {
-      id: uid(), tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, rubro: c.rubro,
+      id: uid(), tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, rubro,
       foto: ac ? b.foto.aclarada : b.foto.original,
       vista: ac ? b.foto.vistaAclarada : b.foto.vistaOriginal,
       mini: ac ? b.foto.miniAclarada : b.foto.miniOriginal,
@@ -746,7 +758,7 @@ const A = {
 
   async editar(el) {
     const i = await DB.uno(el.dataset.arg);
-    E.borrador = { editId: i.id, mini: i.mini, campos: { tipo: i.tipo, lugar: i.lugar, fecha: i.fecha, nro: ultimos4(i.nro), monto: montoTexto(i.monto), rubro: i.rubro } };
+    E.borrador = { editId: i.id, mini: i.mini, campos: { tipo: i.tipo, lugar: i.lugar, fecha: i.fecha, nro: ultimos4(i.nro), monto: montoTexto(i.monto), rubro: esOtros(i.rubro) ? 'Otros' : i.rubro, rubroOtro: esOtros(i.rubro) ? detalleOtros(i.rubro) : '' } };
     ir('datos');
   },
 
