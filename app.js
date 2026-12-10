@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios', 'Otros'];
@@ -156,13 +156,151 @@ function aclarar(origen) {
 const aBlob = (c, q = 0.8) => new Promise((ok) => c.toBlob(ok, 'image/jpeg', q));
 const miniatura = (c, max = 160) => aCanvas(c, max).toDataURL('image/jpeg', 0.6);
 
+/* ---------- Escaneo: encontrar el ticket en la foto y enderezarlo ---------- */
+// Busca el papel (la zona clara más grande) y devuelve sus 4 esquinas
+// [arriba-izq, arriba-der, abajo-der, abajo-izq] en coordenadas de `origen`, o null.
+function detectarPapel(origen) {
+  const chico = aCanvas(origen, 360);
+  const w = chico.width, h = chico.height, n = w * h;
+  const px = chico.getContext('2d').getImageData(0, 0, w, h).data;
+  let gris = new Float32Array(n);
+  for (let i = 0; i < n; i++) gris[i] = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
+  // Suavizado (dos pasadas de caja 3x3) para que el texto no parta el papel.
+  for (let pasada = 0; pasada < 2; pasada++) {
+    const o = new Float32Array(n);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let s = 0, c = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const yy = y + dy, xx = x + dx;
+        if (yy >= 0 && yy < h && xx >= 0 && xx < w) { s += gris[yy * w + xx]; c++; }
+      }
+      o[y * w + x] = s / c;
+    }
+    gris = o;
+  }
+  // Umbral de Otsu: separa lo claro (papel) de lo oscuro (fondo).
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) hist[gris[i] | 0]++;
+  let suma = 0; for (let v = 0; v < 256; v++) suma += v * hist[v];
+  let sB = 0, wB = 0, mejor = 0, umbral = 128;
+  for (let v = 0; v < 256; v++) {
+    wB += hist[v]; if (!wB) continue;
+    const wF = n - wB; if (!wF) break;
+    sB += v * hist[v];
+    const d = sB / wB - (suma - sB) / wF, entre = wB * wF * d * d;
+    if (entre > mejor) { mejor = entre; umbral = v; }
+  }
+  const claro = new Uint8Array(n);
+  let nClaro = 0;
+  for (let i = 0; i < n; i++) if (gris[i] > umbral) { claro[i] = 1; nClaro++; }
+  if (nClaro < n * 0.08 || nClaro > n * 0.93) return null; // no hay contraste papel/fondo
+  // La mancha clara más grande.
+  const etiqueta = new Int32Array(n).fill(-1), pila = new Int32Array(n);
+  let mayor = -1, tamMayor = 0, actual = 0;
+  for (let i = 0; i < n; i++) {
+    if (!claro[i] || etiqueta[i] !== -1) continue;
+    let tope = 0, tam = 0; pila[tope++] = i; etiqueta[i] = actual;
+    while (tope) {
+      const k = pila[--tope]; tam++;
+      const x = k % w, y = (k - x) / w;
+      if (x > 0 && claro[k - 1] && etiqueta[k - 1] === -1) { etiqueta[k - 1] = actual; pila[tope++] = k - 1; }
+      if (x < w - 1 && claro[k + 1] && etiqueta[k + 1] === -1) { etiqueta[k + 1] = actual; pila[tope++] = k + 1; }
+      if (y > 0 && claro[k - w] && etiqueta[k - w] === -1) { etiqueta[k - w] = actual; pila[tope++] = k - w; }
+      if (y < h - 1 && claro[k + w] && etiqueta[k + w] === -1) { etiqueta[k + w] = actual; pila[tope++] = k + w; }
+    }
+    if (tam > tamMayor) { tamMayor = tam; mayor = actual; }
+    actual++;
+  }
+  if (tamMayor < n * 0.08) return null;
+  // Esquinas: los puntos extremos en las diagonales.
+  let tl = null, tr = null, br = null, bl = null, bordes = 0;
+  let mTL = Infinity, mTR = -Infinity, mBR = -Infinity, mBL = Infinity;
+  for (let k = 0; k < n; k++) {
+    if (etiqueta[k] !== mayor) continue;
+    const x = k % w, y = (k - x) / w;
+    if (x === 0 || y === 0 || x === w - 1 || y === h - 1) bordes++;
+    if (x + y < mTL) { mTL = x + y; tl = [x, y]; }
+    if (x + y > mBR) { mBR = x + y; br = [x, y]; }
+    if (x - y > mTR) { mTR = x - y; tr = [x, y]; }
+    if (x - y < mBL) { mBL = x - y; bl = [x, y]; }
+  }
+  if (bordes > 2 * (w + h) * 0.5) return null; // el papel ocupa toda la foto: no hace falta recortar
+  const quad = [tl, tr, br, bl];
+  // Área del cuadrilátero (fórmula del zapatero) y controles de forma.
+  let area = 0;
+  for (let i = 0; i < 4; i++) { const [x1, y1] = quad[i], [x2, y2] = quad[(i + 1) % 4]; area += x1 * y2 - x2 * y1; }
+  area = Math.abs(area) / 2;
+  if (area < n * 0.1) return null;
+  if (tamMayor / area < 0.75) return null; // la mancha no tiene forma de hoja
+  for (let i = 0; i < 4; i++) {
+    const a = quad[i], b = quad[(i + 1) % 4], c = quad[(i + 2) % 4];
+    if ((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) <= 0) return null; // no convexo
+  }
+  // De la foto chica a la original, con un pequeño margen hacia afuera.
+  const k = origen.width / w, cx = (tl[0] + tr[0] + br[0] + bl[0]) / 4, cy = (tl[1] + tr[1] + br[1] + bl[1]) / 4;
+  return quad.map(([x, y]) => [Math.min(origen.width - 1, Math.max(0, (cx + (x + 0.5 - cx) * 1.015) * k)),
+    Math.min(origen.height - 1, Math.max(0, (cy + (y + 0.5 - cy) * 1.015) * k))]);
+}
+
+// Endereza el cuadrilátero `quad` de `origen` a un rectángulo (corrección de perspectiva).
+function enderezar(origen, quad, max = 1600) {
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const [tl, tr, br, bl] = quad;
+  let W = Math.max(d(tl, tr), d(bl, br)), H = Math.max(d(tl, bl), d(tr, br));
+  const k = Math.min(1, max / Math.max(W, H)); W = Math.round(W * k); H = Math.round(H * k);
+  // Homografía del rectángulo destino a la foto: resolvemos el sistema de 8 ecuaciones.
+  const dst = [[0, 0], [W, 0], [W, H], [0, H]], A = [], B = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = dst[i], [u, v] = quad[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); B.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); B.push(v);
+  }
+  for (let c = 0; c < 8; c++) {
+    let piv = c; for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[piv][c])) piv = r;
+    [A[c], A[piv]] = [A[piv], A[c]]; [B[c], B[piv]] = [B[piv], B[c]];
+    for (let r = 0; r < 8; r++) {
+      if (r === c) continue;
+      const f = A[r][c] / A[c][c];
+      for (let k2 = c; k2 < 8; k2++) A[r][k2] -= f * A[c][k2];
+      B[r] -= f * B[c];
+    }
+  }
+  const m = B.map((b, i) => b / A[i][i]);
+  const sw = origen.width, sh = origen.height;
+  const src = origen.getContext('2d').getImageData(0, 0, sw, sh).data;
+  const out = document.createElement('canvas'); out.width = W; out.height = H;
+  const octx = out.getContext('2d'), im = octx.createImageData(W, H), o = im.data;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const z = m[6] * x + m[7] * y + 1;
+      let u = (m[0] * x + m[1] * y + m[2]) / z, v = (m[3] * x + m[4] * y + m[5]) / z;
+      if (u < 0) u = 0; if (v < 0) v = 0; if (u > sw - 1.001) u = sw - 1.001; if (v > sh - 1.001) v = sh - 1.001;
+      const x0 = u | 0, y0 = v | 0, fx = u - x0, fy = v - y0;
+      const i00 = (y0 * sw + x0) * 4, i10 = i00 + 4, i01 = i00 + sw * 4, i11 = i01 + 4, j = (y * W + x) * 4;
+      for (let ch = 0; ch < 3; ch++) {
+        const a = src[i00 + ch] + (src[i10 + ch] - src[i00 + ch]) * fx, b = src[i01 + ch] + (src[i11 + ch] - src[i01 + ch]) * fx;
+        o[j + ch] = a + (b - a) * fy;
+      }
+      o[j + 3] = 255;
+    }
+  }
+  octx.putImageData(im, 0, 0);
+  return out;
+}
+
 async function procesarFoto(file) {
   const img = await cargarImagen(file);
   const base = aCanvas(img, 1600);
-  const fuente = aCanvas(img, 3000); // en alta resolución, solo para buscar el QR
+  const fuente = aCanvas(img, 3000); // en alta resolución, para buscar el QR y enderezar
   if (img.close) img.close();
-  const mejor = aclarar(base);
+  let recortada = null;
+  try {
+    const quad = detectarPapel(fuente);
+    if (quad) recortada = enderezar(fuente, quad);
+  } catch (e) { recortada = null; }
+  const mejor = aclarar(recortada || base);
   return {
+    recortada: !!recortada,
     original: await aBlob(base), aclarada: await aBlob(mejor),
     vistaOriginal: await aBlob(aCanvas(base, 800), 0.75), vistaAclarada: await aBlob(aCanvas(mejor, 800), 0.75),
     miniOriginal: miniatura(base), miniAclarada: miniatura(mejor),
@@ -291,9 +429,59 @@ function aplicarQR(d) {
   if (d.fecha) c.fecha = d.fecha;
   if (d.nro) c.nro = d.nro;
   if (d.monto) c.monto = montoTexto(d.monto);
-  b.qrLeido = true;
+  b.qrLeido = true; b.ia = null; b.marcas = {};
   toast(d.moneda && d.moneda !== 'PES' ? 'QR leído. Ojo: el comprobante no está en pesos.' : 'QR leído. Revisá los datos y completá lugar y rubro.');
   render();
+}
+
+/* ---------- Lectura automática de la foto (QR y, si no hay, IA) ---------- */
+// Devuelve true si el campo tenía la marca de "leído de la foto".
+function marcarTocado(campo) {
+  const b = E.borrador; if (!b) return false;
+  (b.tocados = b.tocados || {})[campo] = true;
+  if (b.marcas && b.marcas[campo]) { delete b.marcas[campo]; return true; }
+  return false;
+}
+
+// Vuelve a dibujar sin perder el campo donde se está escribiendo.
+function renderConservando() {
+  const a = document.activeElement, id = a && a.id, sel = a && a.selectionStart, y = window.scrollY;
+  render(); window.scrollTo(0, y);
+  if (id) { const n = document.getElementById(id); if (n) { n.focus(); try { n.setSelectionRange(sel, sel); } catch (e) { /* fecha */ } } }
+}
+
+async function autocompletar(b) {
+  if (!b || !b.foto || b.editId) return;
+  // 1) QR de factura electrónica: datos exactos.
+  try {
+    const textos = await buscarQR(b.foto.fuente);
+    for (const t of textos) { const d = interpretarQR(t); if (d && E.borrador === b) { aplicarQR(d); return; } }
+  } catch (e) { /* sin QR */ }
+  if (E.borrador !== b) return;
+  // 2) IA en la nube (por el puente).
+  const c = cfg.get();
+  if (!c.url) return;
+  if (!navigator.onLine) { b.ia = 'offline'; if (['foto', 'datos'].includes(E.vista)) renderConservando(); return; }
+  b.ia = 'leyendo'; if (E.vista === 'datos') renderConservando();
+  try {
+    const r = await enviarAlPuente(c.url, { accion: 'leerFoto', clave: c.clave, foto: await aBase64(b.foto.aclarada) });
+    if (E.borrador !== b) return;
+    if (!r.ok) {
+      if (r.error === 'sin-ia') { b.ia = null; return; } // la IA no está configurada en el puente
+      b.ia = 'error'; b.iaError = r.error === 'Acción desconocida' ? 'hay que actualizar el puente.' : (r.error === 'clave' ? 'la clave no coincide.' : r.error);
+    } else {
+      const d = r.datos || {}, campos = b.campos, toc = b.tocados || {};
+      b.marcas = b.marcas || {};
+      const poner = (k, v) => { if (v != null && v !== '' && !toc[k] && !b.qrLeido) { campos[k] = v; b.marcas[k] = true; } };
+      poner('lugar', d.lugar); poner('tipo', d.tipo); poner('fecha', d.fecha && d.fecha <= hoyISO() ? d.fecha : null);
+      poner('nro', d.nro); poner('monto', d.monto ? montoTexto(d.monto) : null); poner('rubro', d.rubro);
+      b.ia = 'listo';
+    }
+  } catch (e) {
+    if (E.borrador !== b) return;
+    b.ia = 'error'; b.iaError = 'revisá la conexión.';
+  }
+  if (['foto', 'datos'].includes(E.vista)) renderConservando();
 }
 
 /* ---------- Estado de la app ---------- */
@@ -391,7 +579,7 @@ function vFoto() {
   if (b?.foto) {
     const url = objUrl(b.usar === 'aclarada' ? b.foto.vistaAclarada : b.foto.vistaOriginal);
     visor = `<img src="${url}" alt="Foto del comprobante">
-      ${b.usar === 'aclarada' ? `<div class="chip" style="color:#fff">${IC.sol} Aclarada automáticamente</div>` : ''}`;
+      ${b.usar === 'aclarada' ? `<div class="chip" style="color:#fff">${IC.sol} ${b.foto.recortada ? 'Escaneada: recortada y aclarada' : 'Aclarada (no se encontró el borde del ticket)'}</div>` : ''}`;
   }
   return `<section class="pantalla oscura">
     <header class="cab">
@@ -401,7 +589,7 @@ function vFoto() {
     <div class="visor">${visor}</div>
     ${b?.foto ? `<div class="segmento" role="group" aria-label="Versión de la foto">
       <button data-acc="usar" data-arg="original" aria-pressed="${b.usar === 'original'}">Original</button>
-      <button data-acc="usar" data-arg="aclarada" aria-pressed="${b.usar === 'aclarada'}">Aclarada</button>
+      <button data-acc="usar" data-arg="aclarada" aria-pressed="${b.usar === 'aclarada'}">${b.foto.recortada ? 'Escaneada' : 'Aclarada'}</button>
     </div>` : ''}
     ${b?.foto ? `<div style="padding:14px 20px 0">
       <button class="btn contorno" data-acc="leerQR">${IC.qr} ${b.qrLeido ? 'QR leído ✓' : 'Leer QR de factura electrónica'}</button>
@@ -411,6 +599,20 @@ function vFoto() {
       <button class="btn verde2" data-acc="usarFoto" ${b?.foto ? '' : 'disabled'}>Usar esta foto</button>
     </div></div>
   </section>`;
+}
+
+// Etiqueta que se muestra al lado de un campo completado desde la foto.
+const tagIA = (b, campo) => (b.marcas || {})[campo] ? ' <span class="tag-ia">De la foto</span>' : '';
+const claseIA = (b, campo) => (b.marcas || {})[campo] ? ' ia' : '';
+
+function avisoIA(b) {
+  const n = Object.keys(b.marcas || {}).length;
+  if (b.ia === 'leyendo') return `<div class="aviso verde" style="margin:0"><span class="girando" style="display:flex">${IC.sync}</span><div>Leyendo los datos de la foto…</div></div>`;
+  if (b.ia === 'listo' && n) return `<div class="aviso ambar" style="margin:0">${IC.alerta}<div>Completamos <strong>${n} dato${n === 1 ? '' : 's'}</strong> con la foto. Revisá los marcados en amarillo antes de guardar.</div></div>`;
+  if (b.ia === 'listo') return `<div class="aviso ambar" style="margin:0">${IC.alerta}<div>No se pudieron leer datos de la foto. Completalos a mano.</div></div>`;
+  if (b.ia === 'error') return `<div class="aviso ambar" style="margin:0">${IC.alerta}<div>No se pudo leer la foto: ${esc(b.iaError || '')}</div>${navigator.onLine ? '<button class="accion" data-acc="releer">Reintentar</button>' : ''}</div>`;
+  if (b.ia === 'offline') return `<div class="aviso ambar" style="margin:0">${IC.sinSenal}<div>Sin señal: los datos no se leyeron solos. Completalos a mano.</div></div>`;
+  return '';
 }
 
 function vDatos() {
@@ -424,31 +626,32 @@ function vDatos() {
       <div class="miniatura-cab" style="background-image:url('${mini}')" role="img" aria-label="Miniatura de la foto"></div>
     </header>
     <form class="form" id="formDatos" novalidate>
-      <fieldset class="grupo"><legend>Tipo de comprobante</legend>
-        <div class="chips">${TIPOS.map((t) => `<button type="button" class="chip-btn" data-acc="elegir" data-campo="tipo" data-arg="${t}" aria-pressed="${c.tipo === t}">${t}</button>`).join('')}</div>
+      ${b.editId ? '' : avisoIA(b)}
+      <fieldset class="grupo"><legend>Tipo de comprobante${tagIA(b, 'tipo')}</legend>
+        <div class="chips">${TIPOS.map((t) => `<button type="button" class="chip-btn" data-acc="elegir" data-campo="tipo" data-arg="${t}" aria-pressed="${c.tipo === t}" ${c.tipo === t && (b.marcas || {}).tipo ? 'data-ia="1"' : ''}>${t}</button>`).join('')}</div>
         ${err.tipo ? `<div class="error">${err.tipo}</div>` : ''}
       </fieldset>
       <div class="campo">
-        <label for="f-lugar">Nombre / lugar</label>
-        <input class="entrada" id="f-lugar" data-campo="lugar" list="lugares" autocomplete="off" autocapitalize="words" value="${esc(c.lugar)}">
+        <label for="f-lugar">Nombre / lugar${tagIA(b, 'lugar')}</label>
+        <input class="entrada${claseIA(b, 'lugar')}" id="f-lugar" data-campo="lugar" list="lugares" autocomplete="off" autocapitalize="words" value="${esc(c.lugar)}">
         <datalist id="lugares">${lugares.map((l) => `<option value="${esc(l)}">`).join('')}</datalist>
         ${err.lugar ? `<div class="error">${err.lugar}</div>` : ''}
       </div>
       <div class="fila2">
-        <div class="campo"><label for="f-fecha">Fecha</label>
-          <input class="entrada" id="f-fecha" type="date" data-campo="fecha" max="${hoyISO()}" value="${esc(c.fecha)}">
+        <div class="campo"><label for="f-fecha">Fecha${tagIA(b, 'fecha')}</label>
+          <input class="entrada${claseIA(b, 'fecha')}" id="f-fecha" type="date" data-campo="fecha" max="${hoyISO()}" value="${esc(c.fecha)}">
           ${err.fecha ? `<div class="error">${err.fecha}</div>` : ''}</div>
-        <div class="campo"><label for="f-nro">Nº (últimos 4)</label>
-          <input class="entrada" id="f-nro" data-campo="nro" autocomplete="off" inputmode="numeric" placeholder="1234" value="${esc(c.nro)}">
+        <div class="campo"><label for="f-nro">Nº (últimos 4)${tagIA(b, 'nro')}</label>
+          <input class="entrada${claseIA(b, 'nro')}" id="f-nro" data-campo="nro" autocomplete="off" inputmode="numeric" placeholder="1234" value="${esc(c.nro)}">
           ${err.nro ? `<div class="error">${err.nro}</div>` : ''}</div>
       </div>
       <div class="campo">
-        <label for="f-monto">Monto total</label>
-        <div class="monto-caja"><span>$</span><input id="f-monto" data-campo="monto" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(c.monto)}"></div>
+        <label for="f-monto">Monto total${tagIA(b, 'monto')}</label>
+        <div class="monto-caja${claseIA(b, 'monto')}"><span>$</span><input id="f-monto" data-campo="monto" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(c.monto)}"></div>
         ${err.monto ? `<div class="error">${err.monto}</div>` : ''}
       </div>
-      <fieldset class="grupo"><legend>Rubro</legend>
-        <div class="rubros">${RUBROS.map((r) => `<button type="button" class="rubro-btn" data-acc="elegir" data-campo="rubro" data-arg="${r}" aria-pressed="${c.rubro === r}">${r}</button>`).join('')}</div>
+      <fieldset class="grupo"><legend>Rubro${tagIA(b, 'rubro')}</legend>
+        <div class="rubros">${RUBROS.map((r) => `<button type="button" class="rubro-btn" data-acc="elegir" data-campo="rubro" data-arg="${r}" aria-pressed="${c.rubro === r}" ${c.rubro === r && (b.marcas || {}).rubro ? 'data-ia="1"' : ''}>${r}</button>`).join('')}</div>
         ${err.rubro ? `<div class="error">${err.rubro}</div>` : ''}
         ${c.rubro === 'Otros' ? `<div class="campo" style="margin-top:12px">
           <label for="f-otro">¿Qué tipo de gasto es?</label>
@@ -703,11 +906,13 @@ const A = {
   },
 
   cerrarEscaner() { Escaner.cerrar(); },
+  releer() { const b = E.borrador; if (b) { b.ia = null; autocompletar(b); } },
 
   usarFoto() { ir('datos'); },
 
   elegir(el) {
     E.borrador.campos[el.dataset.campo] = el.dataset.arg;
+    marcarTocado(el.dataset.campo);
     if (E.borrador.errores) delete E.borrador.errores[el.dataset.campo];
     const y = window.scrollY; render(); window.scrollTo(0, y);
     if (el.dataset.campo === 'rubro' && el.dataset.arg === 'Otros') { const o = $('#f-otro'); if (o && !o.value) o.focus(); }
@@ -848,6 +1053,10 @@ document.addEventListener('input', (ev) => {
     if (limpio !== t.value) t.value = limpio;
   }
   if (t.dataset.campo && E.borrador) {
+    if (marcarTocado(t.dataset.campo)) {
+      t.classList.remove('ia'); t.closest('.monto-caja')?.classList.remove('ia');
+      t.closest('.campo')?.querySelector('.tag-ia')?.remove();
+    }
     E.borrador.campos[t.dataset.campo] = t.value;
     if (E.borrador.errores?.[t.dataset.campo]) { delete E.borrador.errores[t.dataset.campo]; const e = t.closest('.campo')?.querySelector('.error'); if (e) e.remove(); }
   }
@@ -868,7 +1077,8 @@ $('#camara').addEventListener('change', async (ev) => {
   const file = ev.target.files && ev.target.files[0];
   if (!file) return;
   const campos = E.borrador?.campos && !E.borrador.editId ? E.borrador.campos : { tipo: '', lugar: '', fecha: hoyISO(), nro: '', monto: '', rubro: '' };
-  E.borrador = { usar: 'aclarada', foto: null, campos };
+  const prev = E.borrador && !E.borrador.editId ? E.borrador : null;
+  E.borrador = { usar: 'aclarada', foto: null, campos, tocados: prev ? prev.tocados : {}, marcas: prev ? prev.marcas : {} };
   if (E.vista !== 'foto') ir('foto'); else render();
   try {
     E.borrador.foto = await procesarFoto(file);
@@ -876,6 +1086,7 @@ $('#camara').addEventListener('change', async (ev) => {
     toast('No se pudo abrir la foto. Probá sacarla de nuevo.');
   }
   if (E.vista === 'foto') render();
+  autocompletar(E.borrador);
 });
 
 /* ---------- Envío a Google Sheets ---------- */

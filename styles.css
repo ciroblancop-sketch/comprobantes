@@ -176,3 +176,10 @@ a { color: var(--verde); }
 #escaner .marco { position: relative; width: min(70vw, 300px); aspect-ratio: 1; border: 3px solid #fff; border-radius: 18px; box-shadow: 0 0 0 100vmax rgba(0,0,0,.45); }
 #escaner .esc-txt { position: relative; margin-top: 24px; color: #fff; font-size: 16px; font-weight: 600; text-align: center; padding: 0 32px; text-shadow: 0 1px 3px rgba(0,0,0,.6); }
 #escaner .esc-cerrar { position: absolute; left: 20px; right: 20px; bottom: max(24px, env(safe-area-inset-bottom)); width: auto; }
+
+/* Campos completados por la lectura de la foto */
+.tag-ia { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 6px; background: #FBEBD6; color: #6B3A08; font-size: 11px; font-weight: 600; vertical-align: 1px; }
+.entrada.ia, .monto-caja.ia { border-color: #D99A3E; background: #FFF8EC; }
+.monto-caja.ia input { background: transparent; }
+.chip-btn[data-ia="1"] { background: #9A5F12; border-color: #9A5F12; }
+.rubro-btn[data-ia="1"] { background: #FFF1DC; border-color: #D99A3E; color: #5A3206; }

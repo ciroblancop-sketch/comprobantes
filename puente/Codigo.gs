@@ -12,8 +12,14 @@
  *    junto con la misma CLAVE.
  */
 
-const VERSION_PUENTE = 3;
+const VERSION_PUENTE = 4;
 const CLAVE = 'CAMBIAR-ESTA-CLAVE';
+
+// Lectura de fotos con IA (Gemini). Sacá una clave gratis en https://aistudio.google.com/apikey
+// y pegala entre las comillas. Si la dejás vacía, la app funciona igual pero sin lectura automática.
+const GEMINI_CLAVE = '';
+// Modelos a probar en orden (si uno deja de existir, se usa el siguiente).
+const GEMINI_MODELOS = ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
 const HOJA = 'Comprobantes';
 const CARPETA = 'Comprobantes';
 const COLUMNAS = ['Fecha', 'Tipo de comprobante', 'Nombre / lugar', 'Nº de ticket', 'Monto', 'Rubro', 'Foto', 'Cargado el', 'ID'];
@@ -30,6 +36,7 @@ function doPost(e) {
     if (d.accion === 'guardar') return responder(guardar(d));
     if (d.accion === 'borrar') return responder(borrar(d));
     if (d.accion === 'listar') return responder(listar());
+    if (d.accion === 'leerFoto') return responder(leerFoto(d));
     return responder({ ok: false, error: 'Acción desconocida' });
   } catch (err) {
     return responder({ ok: false, error: String(err && err.message || err) });
@@ -142,6 +149,86 @@ function listar() {
     });
   });
   return { ok: true, items: items };
+}
+
+// Lee una foto de ticket/factura/recibo con Gemini y devuelve los datos que se vean.
+const RUBROS_IA = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero', 'Pileta',
+  'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios'];
+
+function leerFoto(d) {
+  if (!GEMINI_CLAVE) return { ok: false, error: 'sin-ia' };
+  if (!d.foto) return { ok: false, error: 'Falta la foto' };
+  const instrucciones = [
+    'Sos un asistente que lee comprobantes de gastos de un campo en Argentina (tickets, tiques fiscales, facturas A/B/C y recibos).',
+    'Leé la imagen y devolvé SOLO lo que se lea con seguridad. Si un dato no se ve claro, devolvé null. Nunca inventes ni adivines números.',
+    '- lugar: nombre comercial o razón social de QUIEN EMITE el comprobante (el comercio o proveedor), no el del cliente. Si hay nombre de fantasía (ej. "YPF", "Agroveterinaria La Pampa"), preferilo a la razón social.',
+    '- tipo: "Factura A", "Factura B" o "Factura C" si dice FACTURA con esa letra (o "Tique Factura A/B"); "Ticket" para tiques, tickets de controlador fiscal o comprobantes no válidos como factura; "Recibo" si dice RECIBO.',
+    '- fecha: fecha de emisión en formato AAAA-MM-DD. En Argentina las fechas se escriben día/mes/año.',
+    '- numero: los ÚLTIMOS 4 DÍGITOS del número de comprobante (por ejemplo de "0004-00018233" son "8233"). No uses el CUIT, el punto de venta, el CAE ni números de teléfono.',
+    '- monto: el TOTAL final a pagar, como número con punto decimal (ej. "$ 98.400,50" es 98400.5). No uses subtotales, IVA ni el precio por litro.',
+    '- rubro: la categoría de gasto que mejor corresponda según lo que se compró, solo si es bastante claro. Combustible para nafta/gasoil; Veterinario para remedios, vacunas o servicios veterinarios de hacienda; Animales domésticos para perros/gatos/mascotas; Mantenimiento ganadero para alambres, bebederos, corrales, insumos de hacienda; Empleados/Empleados temporarios para sueldos o jornales.'
+  ].join('\n');
+  const cuerpo = {
+    contents: [{ role: 'user', parts: [{ text: instrucciones }, { inline_data: { mime_type: 'image/jpeg', data: d.foto } }] }],
+    generationConfig: {
+      temperature: 0,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          lugar: { type: 'STRING', nullable: true },
+          tipo: { type: 'STRING', nullable: true, enum: ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'] },
+          fecha: { type: 'STRING', nullable: true },
+          numero: { type: 'STRING', nullable: true },
+          monto: { type: 'NUMBER', nullable: true },
+          rubro: { type: 'STRING', nullable: true, enum: RUBROS_IA }
+        }
+      }
+    }
+  };
+  let ultimoError = '';
+  for (const modelo of GEMINI_MODELOS) {
+    const r = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + modelo + ':generateContent', {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      headers: { 'x-goog-api-key': GEMINI_CLAVE },
+      payload: JSON.stringify(cuerpo)
+    });
+    const codigo = r.getResponseCode();
+    if (codigo === 404) { ultimoError = 'Modelo ' + modelo + ' no disponible'; continue; }
+    if (codigo === 400 && /API key/i.test(r.getContentText())) return { ok: false, error: 'La clave de Gemini no es válida' };
+    if (codigo === 429) return { ok: false, error: 'Se alcanzó el límite gratis de Gemini por ahora. Probá en un rato.' };
+    if (codigo !== 200) { ultimoError = 'Gemini respondió ' + codigo; continue; }
+    try {
+      const j = JSON.parse(r.getContentText());
+      const texto = j.candidates[0].content.parts.map(function (p) { return p.text || ''; }).join('');
+      const x = JSON.parse(texto);
+      const dig = String(x.numero == null ? '' : x.numero).replace(/\D/g, '');
+      return {
+        ok: true, modelo: modelo,
+        datos: {
+          lugar: x.lugar ? String(x.lugar).trim().slice(0, 80) : null,
+          tipo: x.tipo || null,
+          fecha: normalizarFecha(x.fecha),
+          nro: dig ? dig.slice(-4).padStart(4, '0') : null,
+          monto: typeof x.monto === 'number' && x.monto > 0 ? Math.round(x.monto * 100) / 100 : null,
+          rubro: RUBROS_IA.indexOf(x.rubro) >= 0 ? x.rubro : null
+        }
+      };
+    } catch (e) { ultimoError = 'Respuesta de Gemini no válida'; }
+  }
+  return { ok: false, error: ultimoError || 'No se pudo leer la foto' };
+}
+
+// Acepta AAAA-MM-DD o DD/MM/AAAA (también con año de 2 dígitos).
+function normalizarFecha(f) {
+  f = String(f || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(f)) return f;
+  const m = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2}|\d{4})$/.exec(f);
+  if (!m) return null;
+  const anio = m[3].length === 2 ? '20' + m[3] : m[3];
+  const mes = ('0' + m[2]).slice(-2), dia = ('0' + m[1]).slice(-2);
+  if (+mes < 1 || +mes > 12 || +dia < 1 || +dia > 31) return null;
+  return anio + '-' + mes + '-' + dia;
 }
 
 /** Ejecutar una vez a mano: arma la hoja y pide los permisos. */
