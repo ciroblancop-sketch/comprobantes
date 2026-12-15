@@ -297,3 +297,13 @@ function limpiar(s) {
 function responder(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
+
+/** Ejecutar a mano para dar el permiso de Gemini y probar la clave. */
+function probarIA() {
+  const r = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + GEMINI_MODELOS[0] + ':generateContent', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: { 'x-goog-api-key': GEMINI_CLAVE },
+    payload: JSON.stringify({ contents: [{ parts: [{ text: 'Respondé solo con la palabra: funciona' }] }] })
+  });
+  Logger.log('Gemini respondió ' + r.getResponseCode() + ': ' + r.getContentText().slice(0, 300));
+}
