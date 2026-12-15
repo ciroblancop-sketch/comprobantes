@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios', 'Otros'];
@@ -564,11 +564,11 @@ function fila(i) {
   return `<button class="item" data-acc="detalle" data-arg="${esc(i.id)}">
     <div class="mini" ${i.mini ? `style="background-image:url('${i.mini}')"` : ''}></div>
     <div class="medio">
-      <div class="t1">${esc(i.lugar)}</div>
-      <div class="t2">${esc(i.tipo)} · ${esc(i.nro)}</div>
-      <div class="rub">${esc(i.rubro)}</div>
+      <div class="t1">${i.lugar ? esc(i.lugar) : '<span style="color:var(--gris)">Sin nombre</span>'}</div>
+      <div class="t2">${esc([i.tipo, i.nro].filter(Boolean).join(' · ') || fechaCorta(i.fecha))}</div>
+      ${i.rubro ? `<div class="rub">${esc(i.rubro)}</div>` : ''}
     </div>
-    <div class="der"><div class="monto">${pesosCorto(i.monto)}</div>
+    <div class="der"><div class="monto">${i.monto ? pesosCorto(i.monto) : '<span style="color:var(--gris);font-weight:500">Sin monto</span>'}</div>
       ${i.estado === 'pendiente' ? '<div class="estado pend">Pendiente</div>' : '<div class="estado ok">Enviado</div>'}</div>
   </button>`;
 }
@@ -691,12 +691,12 @@ function vGuardado() {
 
 function resumen(i) {
   return `<div class="resumen">
-    <div class="r"><span>Tipo</span><span>${esc(i.tipo)}</span></div>
-    <div class="r"><span>Lugar</span><span>${esc(i.lugar)}</span></div>
+    <div class="r"><span>Tipo</span><span>${esc(i.tipo || '—')}</span></div>
+    <div class="r"><span>Lugar</span><span>${esc(i.lugar || '—')}</span></div>
     <div class="r"><span>Fecha</span><span>${fechaCorta(i.fecha)}</span></div>
-    <div class="r"><span>Nº</span><span>${esc(i.nro)}</span></div>
-    <div class="r"><span>Rubro</span><span>${esc(i.rubro)}</span></div>
-    <div class="r total"><span>Monto</span><span>${pesos(i.monto)}</span></div>
+    <div class="r"><span>Nº</span><span>${esc(i.nro || '—')}</span></div>
+    <div class="r"><span>Rubro</span><span>${esc(i.rubro || '—')}</span></div>
+    <div class="r total"><span>Monto</span><span>${i.monto ? pesos(i.monto) : 'Sin monto'}</span></div>
   </div>`;
 }
 
@@ -744,7 +744,7 @@ function vDetalle() {
   return `<section class="pantalla">
     <header class="cab">
       <button class="icono-btn plano" data-acc="volver" aria-label="Volver">${IC.atras}</button>
-      <h1>${esc(i.lugar)}</h1>
+      <h1>${esc(i.lugar || 'Comprobante')}</h1>
     </header>
     ${img ? `<div class="foto-detalle"><img src="${img}" alt="Foto del comprobante"></div>`
       : `<div class="foto-detalle" style="padding:40px 20px;color:#D7D9D2;font-size:14px;text-align:center">La foto está guardada en Drive.</div>`}
@@ -854,7 +854,7 @@ function vEstadisticas() {
   // Para el nombre de cada lugar se usa la forma en que más veces se escribió.
   const formas = {};
   vis.forEach((i) => { const k = claveLugar(i); (formas[k] = formas[k] || {})[i.lugar.trim()] = ((formas[k] || {})[i.lugar.trim()] || 0) + 1; });
-  const nombreLugar = (i) => Object.entries(formas[claveLugar(i)]).sort((a, b) => b[1] - a[1])[0][0];
+  const nombreLugar = (i) => Object.entries(formas[claveLugar(i)]).sort((a, b) => b[1] - a[1])[0][0] || 'Sin nombre';
   return `<section class="pantalla">
     <header class="cab">
       <button class="icono-btn plano" data-acc="ir" data-arg="inicio" aria-label="Volver al inicio">${IC.atras}</button>
@@ -871,11 +871,12 @@ function vEstadisticas() {
         <button data-acc="estMover" data-arg="1" aria-label="Período siguiente">${IC.der}</button>
       </div>
     </div>
-    ${vis.length ? `
-      ${bloqueTorta('Por rubro', agrupar(vis, (i) => i.rubro, (i) => i.rubro), total, 'verRubro')}
+    ${vis.length && !total ? '<div class="vacio">Los comprobantes de este período no tienen monto cargado.</div>' : ''}
+    ${vis.length && total ? `
+      ${bloqueTorta('Por rubro', agrupar(vis, (i) => i.rubro, (i) => i.rubro || 'Sin rubro'), total, 'verRubro')}
       ${bloqueTorta('Por empresa / lugar', agrupar(vis, claveLugar, nombreLugar), total, 'verLugar')}
       <p class="ayuda" style="padding:0 22px 28px">Tocá un rubro o un lugar para ver sus comprobantes.</p>`
-      : `<div class="vacio">No hay comprobantes ${st.modo === 'mes' ? 'en este mes' : 'en este año'}.</div>`}
+      : (vis.length ? '' : `<div class="vacio">No hay comprobantes ${st.modo === 'mes' ? 'en este mes' : 'en este año'}.</div>`)}
   </section>`;
 }
 
@@ -920,21 +921,21 @@ const A = {
 
   async guardar() {
     const b = E.borrador, c = b.campos, err = {};
-    const monto = parseMonto(c.monto);
-    if (!c.tipo) err.tipo = 'Elegí el tipo de comprobante.';
-    if (!c.lugar.trim()) err.lugar = 'Escribí el nombre o lugar.';
-    if (!c.fecha) err.fecha = 'Poné la fecha.';
+    // Ningún dato es obligatorio: solo se revisa que lo que se cargó tenga sentido.
+    // Sin fecha se usa la de hoy; sin monto queda en 0 ("Sin monto").
+    const montoTxt = String(c.monto || '').trim();
+    const monto = montoTxt ? parseMonto(montoTxt) : 0;
+    if (!c.fecha) c.fecha = hoyISO();
     else if (c.fecha > hoyISO()) err.fecha = 'La fecha no puede ser futura.';
-    if (!/^\d{1,4}$/.test(c.nro.trim())) err.nro = 'Poné los últimos 4 números.';
-    if (isNaN(monto) || monto <= 0) err.monto = 'Poné un monto válido.';
-    if (!c.rubro) err.rubro = 'Elegí un rubro.';
-    else if (c.rubro === 'Otros' && !(c.rubroOtro || '').trim()) err.rubroOtro = 'Escribí qué tipo de gasto es.';
-    const rubro = c.rubro === 'Otros' ? `Otros: ${(c.rubroOtro || '').trim().replace(/^./, (x) => x.toUpperCase())}` : c.rubro;
+    if (c.nro.trim() && !/^\d{1,4}$/.test(c.nro.trim())) err.nro = 'Solo números (los últimos 4).';
+    if (montoTxt && (isNaN(monto) || monto < 0)) err.monto = 'El monto no es válido.';
+    const otro = (c.rubroOtro || '').trim().replace(/^./, (x) => x.toUpperCase());
+    const rubro = c.rubro === 'Otros' ? (otro ? `Otros: ${otro}` : 'Otros') : (c.rubro || '');
     b.errores = err;
     if (Object.keys(err).length) { render(); const p = $('.error'); if (p) p.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
 
     const nro = ultimos4(c.nro), lugar = c.lugar.trim();
-    const dup = E.items.find((i) => i.id !== b.editId && i.nro === nro && i.tipo === c.tipo && i.lugar.toLowerCase() === lugar.toLowerCase());
+    const dup = nro && lugar && E.items.find((i) => i.id !== b.editId && i.nro === nro && i.tipo === c.tipo && i.lugar.toLowerCase() === lugar.toLowerCase());
     if (dup && !confirm(`Ya cargaste un ${dup.tipo} Nº ${dup.nro} de ${dup.lugar} (${pesos(dup.monto)}). ¿Guardarlo igual?`)) return;
 
     if (b.editId) {
@@ -971,7 +972,7 @@ const A = {
     const it = await DB.uno(el.dataset.arg);
     if (!it) return;
     if (it.estado === 'enviado') {
-      if (!confirm(`¿Eliminar ${it.tipo} de ${it.lugar} por ${pesos(it.monto)}?\n\nSe borra de la app y de la planilla. La foto va a la papelera de Drive (se puede recuperar durante 30 días).`)) return;
+      if (!confirm(`¿Eliminar ${it.tipo || 'el comprobante'}${it.lugar ? ' de ' + it.lugar : ''}${it.monto ? ' por ' + pesos(it.monto) : ''}?\n\nSe borra de la app y de la planilla. La foto va a la papelera de Drive (se puede recuperar durante 30 días).`)) return;
       it.estado = 'borrando'; it.foto = null; it.vista = null;
       await DB.guardar(it); await recargar();
       toast(navigator.onLine && cfg.get().url ? 'Eliminado. Borrando de la planilla…' : 'Eliminado. Se va a borrar de la planilla cuando haya señal.');

@@ -81,7 +81,7 @@ function guardar(d) {
       texto(d.tipo),
       texto(d.lugar),
       texto(d.nro),
-      Number(d.monto),
+      Number(d.monto) || '',
       texto(d.rubro),
       fotoUrl ? '=HYPERLINK("' + fotoUrl + '","Ver foto")' : '',
       new Date(),
