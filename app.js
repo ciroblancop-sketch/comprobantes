@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.8.1';
+const VERSION = '1.9.0';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios', 'Otros'];
@@ -291,7 +291,7 @@ function enderezar(origen, quad, max = 1600) {
 async function procesarFoto(file) {
   const img = await cargarImagen(file);
   const base = aCanvas(img, 1600);
-  const fuente = aCanvas(img, 3000); // en alta resolución, para buscar el QR y enderezar
+  const fuente = aCanvas(img, 2400); // en alta resolución, para buscar el QR y enderezar
   if (img.close) img.close();
   let recortada = null;
   try {
@@ -454,8 +454,11 @@ async function autocompletar(b) {
   if (!b || !b.foto || b.editId) return;
   // 1) QR de factura electrónica: datos exactos.
   try {
-    const textos = await buscarQR(b.foto.fuente);
-    for (const t of textos) { const d = interpretarQR(t); if (d && E.borrador === b) { aplicarQR(d); return; } }
+    for (const f of b.fotos) {
+      if (!f) continue;
+      const textos = await buscarQR(f.fuente || f.canvas);
+      for (const t of textos) { const d = interpretarQR(t); if (d && E.borrador === b) { aplicarQR(d); return; } }
+    }
   } catch (e) { /* sin QR */ }
   if (E.borrador !== b) return;
   // 2) IA en la nube (por el puente).
@@ -464,7 +467,9 @@ async function autocompletar(b) {
   if (!navigator.onLine) { b.ia = 'offline'; if (['foto', 'datos'].includes(E.vista)) renderConservando(); return; }
   b.ia = 'leyendo'; if (E.vista === 'datos') renderConservando();
   try {
-    const r = await enviarAlPuente(c.url, { accion: 'leerFoto', clave: c.clave, foto: await aBase64(b.foto.aclarada) });
+    const fotos = [];
+    for (const f of b.fotos) if (f) fotos.push(await aBase64(f.aclarada));
+    const r = await enviarAlPuente(c.url, { accion: 'leerFoto', clave: c.clave, foto: fotos[0], fotos });
     if (E.borrador !== b) return;
     if (!r.ok) {
       if (r.error === 'sin-ia') { b.ia = null; return; } // la IA no está configurada en el puente
@@ -579,28 +584,39 @@ function fila(i) {
 
 function vFoto() {
   const b = E.borrador;
+  const f = b && b.fotos[b.sel];
   let visor = '<div class="cargando">Preparando la foto…</div>';
-  if (b?.foto) {
-    const url = objUrl(b.usar === 'aclarada' ? b.foto.vistaAclarada : b.foto.vistaOriginal);
-    visor = `<img src="${url}" alt="Foto del comprobante">
-      ${b.usar === 'aclarada' ? `<div class="chip" style="color:#fff">${IC.sol} ${b.foto.recortada ? 'Escaneada: recortada y aclarada' : 'Aclarada (no se encontró el borde del ticket)'}</div>` : ''}`;
+  if (f && b.procesando !== b.sel) {
+    const url = objUrl(b.usar === 'aclarada' ? f.vistaAclarada : f.vistaOriginal);
+    visor = `<img src="${url}" alt="Foto ${b.sel + 1} del comprobante">
+      ${b.usar === 'aclarada' ? `<div class="chip" style="color:#fff">${IC.sol} ${f.recortada ? 'Escaneada: recortada y aclarada' : 'Aclarada (no se encontró el borde del ticket)'}</div>` : ''}`;
   }
+  const n = b ? b.fotos.length : 0, hay = !!(b && b.foto);
+  const tiras = hay ? `<div class="tira" role="group" aria-label="Fotos del comprobante">
+      ${b.fotos.map((x, k) => `<div class="tira-item${k === b.sel ? ' sel' : ''}">
+        <button class="tira-foto" data-acc="verFoto" data-arg="${k}" aria-label="Ver foto ${k + 1}" aria-pressed="${k === b.sel}"
+          ${x ? `style="background-image:url('${b.usar === 'aclarada' ? x.miniAclarada : x.miniOriginal}')"` : ''}>${x ? '' : '…'}</button>
+        ${n > 1 ? `<button class="tira-quitar" data-acc="quitarFoto" data-arg="${k}" aria-label="Quitar foto ${k + 1}">×</button>` : ''}
+      </div>`).join('')}
+      ${n < MAX_FOTOS ? `<button class="tira-mas" data-acc="agregarFoto" aria-label="Agregar otra foto">${IC.camara}<span>Agregar</span></button>` : ''}
+    </div>` : '';
   return `<section class="pantalla oscura">
     <header class="cab">
       <button class="icono-btn plano" data-acc="volver" aria-label="Volver">${IC.atras}</button>
-      <div style="flex:1"><div class="sub">Paso 1 de 2</div><div style="font-size:18px;font-weight:700">Revisá la foto</div></div>
+      <div style="flex:1"><div class="sub">Paso 1 de 2</div><div style="font-size:18px;font-weight:700">${n > 1 ? `Revisá las fotos (${b.sel + 1} de ${n})` : 'Revisá la foto'}</div></div>
     </header>
     <div class="visor">${visor}</div>
-    ${b?.foto ? `<div class="segmento" role="group" aria-label="Versión de la foto">
+    ${tiras}
+    ${hay ? `<div class="segmento" role="group" aria-label="Versión de las fotos">
       <button data-acc="usar" data-arg="original" aria-pressed="${b.usar === 'original'}">Original</button>
-      <button data-acc="usar" data-arg="aclarada" aria-pressed="${b.usar === 'aclarada'}">${b.foto.recortada ? 'Escaneada' : 'Aclarada'}</button>
+      <button data-acc="usar" data-arg="aclarada" aria-pressed="${b.usar === 'aclarada'}">${f && f.recortada ? 'Escaneada' : 'Aclarada'}</button>
     </div>` : ''}
-    ${b?.foto ? `<div style="padding:14px 20px 0">
+    ${hay ? `<div style="padding:12px 20px 0">
       <button class="btn contorno" data-acc="leerQR">${IC.qr} ${b.qrLeido ? 'QR leído ✓' : 'Leer QR de factura electrónica'}</button>
-      <div class="nota-qr">Opcional: completa los datos si el comprobante tiene QR</div></div>` : ''}
+      ${n === 1 ? '<div class="nota-qr">¿El ticket es largo o tiene varias hojas? Tocá <b>Agregar</b> para sumar otra foto.</div>' : ''}</div>` : ''}
     <div class="pie"><div class="dos">
-      <button class="btn osc" data-acc="nuevaFoto">Sacar de nuevo</button>
-      <button class="btn verde2" data-acc="usarFoto" ${b?.foto ? '' : 'disabled'}>Usar esta foto</button>
+      <button class="btn osc" data-acc="sacarDeNuevo">${n > 1 ? 'Repetir esta' : 'Sacar de nuevo'}</button>
+      <button class="btn verde2" data-acc="usarFoto" ${hay && b.procesando == null ? '' : 'disabled'}>${n > 1 ? 'Usar las fotos' : 'Usar esta foto'}</button>
     </div></div>
   </section>`;
 }
@@ -757,7 +773,9 @@ function vDetalle() {
         ? `<div class="pastilla ambar">${IC.reloj} Pendiente de envío</div>`
         : `<div class="pastilla verde">${IC.ok.replace('width="22" height="22"', 'width="16" height="16"')} Enviado el ${fechaCorta(i.enviado.slice(0, 10))}</div>`}
       ${resumen(i)}
+      ${(i.vistasExtra || []).length ? `<div class="tira claro">${i.vistasExtra.map((v, k) => `<a class="tira-foto" href="${objUrl(v)}" target="_blank" rel="noopener" aria-label="Ver foto ${k + 2}" style="background-image:url('${objUrl(v)}')"></a>`).join('')}</div>` : ''}
       ${i.fotoUrl ? `<a href="${esc(i.fotoUrl)}" target="_blank" rel="noopener" style="font-weight:600;padding:8px 0">Ver la foto en Drive</a>` : ''}
+      ${(i.fotosExtraUrls || []).map((u, k) => `<a href="${esc(u)}" target="_blank" rel="noopener" style="font-weight:600;padding:4px 0">Ver la foto ${k + 2} en Drive</a>`).join('')}
       ${i.estado === 'enviado' ? '<div class="ayuda">Ya está en la planilla. Si hay que corregir algo, editalo en Google Sheets o eliminalo y cargalo de nuevo.</div>' : ''}
     </div>
     <div class="pie" style="display:flex;flex-direction:column;gap:10px">
@@ -895,7 +913,19 @@ const A = {
   ir: (el) => ir(el.dataset.arg),
   volver: () => history.back(),
 
-  nuevaFoto() { const inp = $('#camara'); inp.value = ''; inp.click(); },
+  nuevaFoto() { E.modoCamara = 'nueva'; const inp = $('#camara'); inp.value = ''; inp.click(); },
+  agregarFoto() { E.modoCamara = 'agregar'; const inp = $('#camara'); inp.value = ''; inp.click(); },
+  sacarDeNuevo() { E.modoCamara = E.borrador && E.borrador.fotos.length > 1 ? 'reemplazar' : 'nueva'; const inp = $('#camara'); inp.value = ''; inp.click(); },
+  verFoto(el) { E.borrador.sel = Number(el.dataset.arg); render(); },
+  quitarFoto(el) {
+    const b = E.borrador, k = Number(el.dataset.arg);
+    if (b.fotos.length < 2 || !confirm(`¿Quitar la foto ${k + 1}?`)) return;
+    const quitada = b.fotos.splice(k, 1)[0];
+    // Si se quitó la principal, la nueva principal necesita su copia grande para el QR.
+    if (k === 0 && b.fotos[0] && !b.fotos[0].fuente) b.fotos[0].fuente = b.fotos[0].canvas;
+    if (quitada) { quitada.fuente = null; quitada.canvas = null; }
+    b.sel = Math.min(b.sel, b.fotos.length - 1); render();
+  },
 
   usar(el) { E.borrador.usar = el.dataset.arg; render(); },
 
@@ -903,8 +933,11 @@ const A = {
     const b = E.borrador;
     toast('Buscando el QR en la foto…');
     try {
-      const textos = await buscarQR(b.foto.fuente);
-      for (const t of textos) { const d = interpretarQR(t); if (d) { aplicarQR(d); return; } }
+      for (const f of b.fotos) {
+        if (!f) continue;
+        const textos = await buscarQR(f.fuente || f.canvas);
+        for (const t of textos) { const d = interpretarQR(t); if (d) { aplicarQR(d); return; } }
+      }
     } catch (e) { /* sigue con la cámara */ }
     // No apareció en la foto: se abre la cámara para enfocar solo el QR.
     Escaner.abrir();
@@ -955,6 +988,8 @@ const A = {
       foto: ac ? b.foto.aclarada : b.foto.original,
       vista: ac ? b.foto.vistaAclarada : b.foto.vistaOriginal,
       mini: ac ? b.foto.miniAclarada : b.foto.miniOriginal,
+      fotosExtra: b.fotos.slice(1).filter(Boolean).map((f) => (ac ? f.aclarada : f.original)),
+      vistasExtra: b.fotos.slice(1).filter(Boolean).map((f) => (ac ? f.vistaAclarada : f.vistaOriginal)),
       estado: 'pendiente', creado: new Date().toISOString()
     };
     await DB.guardar(it); await recargar();
@@ -977,7 +1012,7 @@ const A = {
     if (!it) return;
     if (it.estado === 'enviado') {
       if (!confirm(`¿Eliminar ${it.tipo || 'el comprobante'}${it.lugar ? ' de ' + it.lugar : ''}${it.monto ? ' por ' + pesos(it.monto) : ''}?\n\nSe borra de la app y de la planilla. La foto va a la papelera de Drive (se puede recuperar durante 30 días).`)) return;
-      it.estado = 'borrando'; it.foto = null; it.vista = null;
+      it.estado = 'borrando'; it.foto = null; it.vista = null; it.fotosExtra = null; it.vistasExtra = null;
       await DB.guardar(it); await recargar();
       toast(navigator.onLine && cfg.get().url ? 'Eliminado. Borrando de la planilla…' : 'Eliminado. Se va a borrar de la planilla cuando haya señal.');
       history.back(); sincronizar();
@@ -1016,7 +1051,7 @@ const A = {
   traer: () => traerPlanilla(true),
 
   guardarAjustes() {
-    cfg.set({ url: limpiarUrl($('#a-url').value), clave: $('#a-clave').value.trim() });
+    cfg.set({ url: limpiarUrl($('#a-url').value), clave: $('#a-clave').value.trim() }); E.versionPuente = null;
     toast('Ajustes guardados.'); E.errorEnvio = ''; ir('inicio'); sincronizar();
   },
 
@@ -1078,20 +1113,44 @@ document.addEventListener('focusout', (ev) => {
   }
 });
 
+// Un comprobante puede tener hasta MAX_FOTOS fotos (tickets largos, facturas de varias hojas).
+// b.fotos es la lista; b.foto es siempre la primera (la principal).
+const MAX_FOTOS = 5;
+function nuevoBorrador(campos, prev) {
+  const b = { usar: 'aclarada', fotos: [], sel: 0, campos, tocados: prev ? prev.tocados : {}, marcas: prev ? prev.marcas : {} };
+  Object.defineProperty(b, 'foto', { get() { return this.fotos[0] || null; } });
+  return b;
+}
+
 $('#camara').addEventListener('change', async (ev) => {
   const file = ev.target.files && ev.target.files[0];
   if (!file) return;
-  const campos = E.borrador?.campos && !E.borrador.editId ? E.borrador.campos : { tipo: '', lugar: '', fecha: hoyISO(), nro: '', monto: '', rubro: '' };
-  const prev = E.borrador && !E.borrador.editId ? E.borrador : null;
-  E.borrador = { usar: 'aclarada', foto: null, campos, tocados: prev ? prev.tocados : {}, marcas: prev ? prev.marcas : {} };
+  const modo = E.modoCamara || 'nueva'; E.modoCamara = 'nueva';
+  let b = E.borrador;
+  let idx;
+  if ((modo === 'agregar' || modo === 'reemplazar') && b && b.fotos && !b.editId) {
+    idx = modo === 'agregar' ? b.fotos.length : b.sel;
+    if (modo === 'agregar' && idx >= MAX_FOTOS) { toast(`Hasta ${MAX_FOTOS} fotos por comprobante.`); return; }
+  } else {
+    const prev = b && !b.editId ? b : null;
+    const campos = prev ? prev.campos : { tipo: '', lugar: '', fecha: hoyISO(), nro: '', monto: '', rubro: '' };
+    b = E.borrador = nuevoBorrador(campos, prev);
+    idx = 0;
+  }
+  b.procesando = idx;
   if (E.vista !== 'foto') ir('foto'); else render();
   try {
-    E.borrador.foto = await procesarFoto(file);
+    const f = await procesarFoto(file);
+    b.fotos[idx] = f; b.sel = idx;
+    // Para no llenar la memoria del teléfono, la copia en alta resolución queda solo en la principal.
+    b.fotos.forEach((x, i) => { if (i > 0 && i !== idx && x) x.fuente = null; });
+    if (idx > 0) f.fuente = f.fuente && aCanvas(f.fuente, 1600);
   } catch (e) {
     toast('No se pudo abrir la foto. Probá sacarla de nuevo.');
   }
-  if (E.vista === 'foto') render();
-  autocompletar(E.borrador);
+  b.procesando = null;
+  if (E.borrador === b && E.vista === 'foto') render();
+  if (E.borrador === b && !b.qrLeido) autocompletar(b);
 });
 
 /* ---------- Envío a Google Sheets ---------- */
@@ -1126,6 +1185,13 @@ const aBase64 = (blob) => new Promise((ok, mal) => {
   fr.onerror = mal; fr.readAsDataURL(blob);
 });
 
+// Versión del puente (se pregunta una vez por sesión).
+async function versionPuente(c) {
+  if (E.versionPuente != null) return E.versionPuente;
+  try { const r = await enviarAlPuente(c.url, { accion: 'ping', clave: c.clave }); E.versionPuente = r.version || 1; } catch (e) { return 0; }
+  return E.versionPuente;
+}
+
 function errorDelPuente(r) {
   if (r.error === 'clave') return 'La clave no coincide (revisá Ajustes).';
   if (r.error === 'Acción desconocida') return 'Hay que actualizar el código del puente en la planilla.';
@@ -1156,14 +1222,21 @@ async function sincronizar(manual = false) {
     try {
       const it = await DB.uno(p.id);
       if (!it || it.estado !== 'pendiente') continue;
+      const extras = it.fotosExtra || [];
+      if (extras.length && (await versionPuente(c)) < 5) {
+        E.errorEnvio = 'Para enviar comprobantes con varias fotos hay que actualizar el puente.'; break;
+      }
+      const fotosExtra = [];
+      for (const f of extras) fotosExtra.push(await aBase64(f));
       const r = await enviarAlPuente(c.url, {
         accion: 'guardar', clave: c.clave, id: it.id, tipo: it.tipo, lugar: it.lugar, fecha: it.fecha,
-        nro: it.nro, monto: it.monto, rubro: it.rubro, creado: it.creado, foto: await aBase64(it.foto)
+        nro: it.nro, monto: it.monto, rubro: it.rubro, creado: it.creado, foto: await aBase64(it.foto), fotosExtra
       });
       if (!r.ok) { E.errorEnvio = errorDelPuente(r); break; }
       // Si lo borraron mientras se enviaba, se borra también de la planilla.
       if (!(await DB.uno(it.id))) { await enviarAlPuente(c.url, { accion: 'borrar', clave: c.clave, id: it.id }); continue; }
       it.estado = 'enviado'; it.enviado = new Date().toISOString(); it.fotoUrl = r.fotoUrl || ''; it.foto = null;
+      it.fotosExtraUrls = r.fotosExtra || []; it.fotosExtra = null;
       await DB.guardar(it); enviados++;
     } catch (e) {
       E.errorEnvio = navigator.onLine ? 'Revisá la conexión o la dirección del puente.' : '';
@@ -1201,6 +1274,7 @@ async function traerPlanilla(avisar = true) {
       if (campos.some((k) => it[k] !== rem[k]) || (rem.fotoUrl && it.fotoUrl !== rem.fotoUrl)) {
         campos.forEach((k) => { it[k] = rem[k]; });
         if (rem.fotoUrl) it.fotoUrl = rem.fotoUrl;
+        if (rem.fotosExtra) it.fotosExtraUrls = rem.fotosExtra;
         await DB.guardar(it); cambiados++;
       }
     }

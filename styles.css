@@ -80,8 +80,8 @@ a { color: var(--verde); }
 .dos { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 
 /* Foto */
-.visor { flex: 1; margin: 4px 20px 0; border-radius: 16px; background: var(--oscuro-2); display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; min-height: 300px; }
-.visor img { max-width: 100%; max-height: 58dvh; display: block; }
+.visor { flex: 1; margin: 4px 20px 0; border-radius: 16px; background: var(--oscuro-2); display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; min-height: 220px; }
+.visor img { max-width: 100%; max-height: 50dvh; display: block; }
 .visor .chip { position: absolute; top: 12px; left: 12px; padding: 6px 10px; border-radius: 999px; background: rgba(20,22,19,0.78); font-size: 12px; display: flex; gap: 6px; align-items: center; }
 .cargando { color: #B9BCB3; font-size: 14px; }
 .segmento { margin: 12px 20px 0; padding: 4px; border-radius: 14px; background: var(--oscuro-2); display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
@@ -184,3 +184,16 @@ a { color: var(--verde); }
 .monto-caja.ia input { background: transparent; }
 .chip-btn[data-ia="1"] { background: #9A5F12; border-color: #9A5F12; }
 .rubro-btn[data-ia="1"] { background: #FFF1DC; border-color: #D99A3E; color: #5A3206; }
+
+/* Varias fotos por comprobante */
+.tira { display: flex; gap: 12px; padding: 14px 20px 4px; overflow-x: auto; align-items: center; scrollbar-width: none; }
+.tira::-webkit-scrollbar { display: none; }
+.tira.claro { padding: 0; }
+.tira-item { position: relative; flex-shrink: 0; }
+.tira-foto { display: block; width: 52px; height: 64px; border-radius: 10px; border: 2px solid transparent; background: #3A3D36 center/cover no-repeat; color: #D7D9D2; padding: 0; }
+.tira.claro .tira-foto { border-color: var(--borde); }
+.tira-item.sel .tira-foto { border-color: #7FD18B; box-shadow: 0 0 0 2px #7FD18B; }
+.tira-quitar { position: absolute; top: -8px; right: -8px; width: 26px; height: 26px; border-radius: 13px; border: 2px solid var(--oscuro); background: #fff; color: var(--oscuro); font-size: 16px; font-weight: 700; line-height: 1; padding: 0; display: flex; align-items: center; justify-content: center; }
+.tira-quitar::after { content: ''; position: absolute; inset: -9px; } /* zona de toque más grande */
+.tira-mas { flex-shrink: 0; width: 64px; height: 64px; border-radius: 10px; border: 1.5px dashed #6B6F65; background: transparent; color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 11px; font-weight: 600; }
+.tira-mas svg { width: 20px; height: 20px; }
