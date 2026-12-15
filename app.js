@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.8.0';
+const VERSION = '1.8.1';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios', 'Otros'];
@@ -468,7 +468,11 @@ async function autocompletar(b) {
     if (E.borrador !== b) return;
     if (!r.ok) {
       if (r.error === 'sin-ia') { b.ia = null; return; } // la IA no está configurada en el puente
-      b.ia = 'error'; b.iaError = r.error === 'Acción desconocida' ? 'hay que actualizar el puente.' : (r.error === 'clave' ? 'la clave no coincide.' : r.error);
+      b.ia = 'error';
+      b.iaError = r.error === 'Acción desconocida' ? 'hay que actualizar el puente.'
+        : r.error === 'clave' ? 'la clave no coincide.'
+        : /UrlFetchApp|external_request|permis/i.test(r.error || '') ? 'al puente le falta el permiso para usar Gemini (en Apps Script, ejecutá "leerFoto" y aceptá los permisos).'
+        : String(r.error || 'error desconocido').slice(0, 160);
     } else {
       const d = r.datos || {}, campos = b.campos, toc = b.tocados || {};
       b.marcas = b.marcas || {};

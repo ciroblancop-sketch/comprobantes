@@ -38,7 +38,8 @@ a { color: var(--verde); }
 .oscura .icono-btn.plano { color: #fff; }
 .icono-btn svg, .btn svg { flex-shrink: 0; }
 
-.aviso { margin: 0 20px 12px; padding: 12px 14px; border-radius: 12px; display: flex; gap: 10px; align-items: center; font-size: 14px; }
+.aviso { margin: 0 20px 12px; padding: 12px 14px; border-radius: 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 14px; }
+.aviso > div { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
 .aviso.ambar { background: var(--ambar-fondo); color: var(--ambar-tinta); }
 .aviso.verde { background: var(--verde-claro); color: var(--verde-osc); }
 .aviso .accion { margin-left: auto; background: transparent; border: 0; font-weight: 700; color: inherit; text-decoration: underline; padding: 8px 0 8px 8px; }
