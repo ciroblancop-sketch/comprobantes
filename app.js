@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '2.0.0';
+const VERSION = '2.0.1';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios', 'Otros'];
@@ -160,89 +160,138 @@ const aBlob = (c, q = 0.8) => new Promise((ok) => c.toBlob(ok, 'image/jpeg', q))
 const miniatura = (c, max = 160) => aCanvas(c, max).toDataURL('image/jpeg', 0.6);
 
 /* ---------- Escaneo: encontrar el ticket en la foto y enderezarlo ---------- */
-// Busca el papel (la zona clara más grande) y devuelve sus 4 esquinas
-// [arriba-izq, arriba-der, abajo-der, abajo-izq] en coordenadas de `origen`, o null.
+// Busca el papel en la foto. Devuelve { quad } con sus 4 esquinas
+// [arriba-izq, arriba-der, abajo-der, abajo-izq] en coordenadas de `origen`,
+// { completa: true } si el papel ocupa casi toda la foto, o null si no lo encuentra.
+// Prueba varias formas de separar el papel del fondo (por brillo y por color)
+// y se queda con la que da una forma más parecida a una hoja.
 function detectarPapel(origen) {
-  const chico = aCanvas(origen, 360);
+  const chico = aCanvas(origen, 400);
   const w = chico.width, h = chico.height, n = w * h;
   const px = chico.getContext('2d').getImageData(0, 0, w, h).data;
-  let gris = new Float32Array(n);
-  for (let i = 0; i < n; i++) gris[i] = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
-  // Suavizado (dos pasadas de caja 3x3) para que el texto no parta el papel.
-  for (let pasada = 0; pasada < 2; pasada++) {
-    const o = new Float32Array(n);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      let s = 0, c = 0;
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const yy = y + dy, xx = x + dx;
-        if (yy >= 0 && yy < h && xx >= 0 && xx < w) { s += gris[yy * w + xx]; c++; }
-      }
-      o[y * w + x] = s / c;
-    }
-    gris = o;
+  const gris = new Float32Array(n), sat = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    gris[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    sat[i] = mx ? (mx - mn) / mx : 0;
   }
-  // Umbral de Otsu: separa lo claro (papel) de lo oscuro (fondo).
+  const suave = (a) => { // caja 5x5 en dos pasadas (horizontal y vertical)
+    let o = new Float32Array(n), t = new Float32Array(n);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0, c = 0; for (let d = -2; d <= 2; d++) { const xx = x + d; if (xx >= 0 && xx < w) { s += a[y * w + xx]; c++; } } t[y * w + x] = s / c; }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0, c = 0; for (let d = -2; d <= 2; d++) { const yy = y + d; if (yy >= 0 && yy < h) { s += t[yy * w + x]; c++; } } o[y * w + x] = s / c; }
+    return o;
+  };
+  const G = suave(gris), S = suave(sat);
+  // Umbral de Otsu del brillo.
   const hist = new Uint32Array(256);
-  for (let i = 0; i < n; i++) hist[gris[i] | 0]++;
+  for (let i = 0; i < n; i++) hist[Math.min(255, G[i] | 0)]++;
   let suma = 0; for (let v = 0; v < 256; v++) suma += v * hist[v];
-  let sB = 0, wB = 0, mejor = 0, umbral = 128;
+  let sB = 0, wB = 0, mejorVar = 0, otsu = 128;
   for (let v = 0; v < 256; v++) {
     wB += hist[v]; if (!wB) continue;
     const wF = n - wB; if (!wF) break;
     sB += v * hist[v];
-    const d = sB / wB - (suma - sB) / wF, entre = wB * wF * d * d;
-    if (entre > mejor) { mejor = entre; umbral = v; }
+    const d = sB / wB - (suma - sB) / wF, e = wB * wF * d * d;
+    if (e > mejorVar) { mejorVar = e; otsu = v; }
   }
-  const claro = new Uint8Array(n);
-  let nClaro = 0;
-  for (let i = 0; i < n; i++) if (gris[i] > umbral) { claro[i] = 1; nClaro++; }
-  if (nClaro < n * 0.08 || nClaro > n * 0.93) return null; // no hay contraste papel/fondo
-  // La mancha clara más grande.
-  const etiqueta = new Int32Array(n).fill(-1), pila = new Int32Array(n);
-  let mayor = -1, tamMayor = 0, actual = 0;
-  for (let i = 0; i < n; i++) {
-    if (!claro[i] || etiqueta[i] !== -1) continue;
-    let tope = 0, tam = 0; pila[tope++] = i; etiqueta[i] = actual;
-    while (tope) {
-      const k = pila[--tope]; tam++;
-      const x = k % w, y = (k - x) / w;
-      if (x > 0 && claro[k - 1] && etiqueta[k - 1] === -1) { etiqueta[k - 1] = actual; pila[tope++] = k - 1; }
-      if (x < w - 1 && claro[k + 1] && etiqueta[k + 1] === -1) { etiqueta[k + 1] = actual; pila[tope++] = k + 1; }
-      if (y > 0 && claro[k - w] && etiqueta[k - w] === -1) { etiqueta[k - w] = actual; pila[tope++] = k - w; }
-      if (y < h - 1 && claro[k + w] && etiqueta[k + w] === -1) { etiqueta[k + w] = actual; pila[tope++] = k + w; }
+  const mascaras = [
+    (i) => G[i] > otsu, (i) => G[i] > otsu + 15, (i) => G[i] > otsu - 15,
+    (i) => S[i] < 0.18 && G[i] > otsu - 25 // papel: claro y sin color (sirve sobre fondos de color)
+  ];
+  const etiqueta = new Int32Array(n), pila = new Int32Array(n);
+  let mejor = null;
+  for (const esPapel of mascaras) {
+    const m = new Uint8Array(n); let cuenta = 0;
+    for (let i = 0; i < n; i++) if (esPapel(i)) { m[i] = 1; cuenta++; }
+    if (cuenta < n * 0.06) continue;
+    // Mancha más grande (con preferencia por la que toca el centro de la foto).
+    etiqueta.fill(-1);
+    let elegida = -1, puntaje = 0, act = 0;
+    const centro = (Math.floor(h / 2)) * w + Math.floor(w / 2);
+    for (let i = 0; i < n; i++) {
+      if (!m[i] || etiqueta[i] !== -1) continue;
+      let tope = 0, tam = 0, tocaCentro = false; pila[tope++] = i; etiqueta[i] = act;
+      while (tope) {
+        const k = pila[--tope]; tam++; if (k === centro) tocaCentro = true;
+        const x = k % w;
+        if (x > 0 && m[k - 1] && etiqueta[k - 1] === -1) { etiqueta[k - 1] = act; pila[tope++] = k - 1; }
+        if (x < w - 1 && m[k + 1] && etiqueta[k + 1] === -1) { etiqueta[k + 1] = act; pila[tope++] = k + 1; }
+        if (k >= w && m[k - w] && etiqueta[k - w] === -1) { etiqueta[k - w] = act; pila[tope++] = k - w; }
+        if (k < n - w && m[k + w] && etiqueta[k + w] === -1) { etiqueta[k + w] = act; pila[tope++] = k + w; }
+      }
+      const p = tam * (tocaCentro ? 1.5 : 1);
+      if (p > puntaje) { puntaje = p; elegida = act; }
+      act++;
     }
-    if (tam > tamMayor) { tamMayor = tam; mayor = actual; }
-    actual++;
+    if (elegida < 0) continue;
+    // Contorno por filas (izquierda y derecha de la mancha) y área contando los huecos del texto.
+    const pts = []; let area = 0;
+    for (let y = 0; y < h; y++) {
+      let x0 = -1, x1 = -1;
+      for (let x = 0; x < w; x++) if (etiqueta[y * w + x] === elegida) { if (x0 < 0) x0 = x; x1 = x; }
+      if (x0 >= 0) { pts.push([x0, y], [x1 + 1, y]); area += x1 + 1 - x0; }
+    }
+    if (area < n * 0.08) continue;
+    const quad = mejorCuadrilatero(envolvente(pts));
+    if (!quad) continue;
+    const aq = areaPoligono(quad);
+    const relleno = area / aq; // 1 = la mancha es un cuadrilátero perfecto
+    if (relleno < 0.82 || relleno > 1.12) continue;
+    if (!mejor || relleno > mejor.relleno) mejor = { quad, aq, relleno };
   }
-  if (tamMayor < n * 0.08) return null;
-  // Esquinas: los puntos extremos en las diagonales.
-  let tl = null, tr = null, br = null, bl = null, bordes = 0;
-  let mTL = Infinity, mTR = -Infinity, mBR = -Infinity, mBL = Infinity;
-  for (let k = 0; k < n; k++) {
-    if (etiqueta[k] !== mayor) continue;
-    const x = k % w, y = (k - x) / w;
-    if (x === 0 || y === 0 || x === w - 1 || y === h - 1) bordes++;
-    if (x + y < mTL) { mTL = x + y; tl = [x, y]; }
-    if (x + y > mBR) { mBR = x + y; br = [x, y]; }
-    if (x - y > mTR) { mTR = x - y; tr = [x, y]; }
-    if (x - y < mBL) { mBL = x - y; bl = [x, y]; }
+  if (!mejor) return null;
+  if (mejor.aq > n * 0.9) return { completa: true }; // el papel ya llena la foto
+  const k = origen.width / w;
+  const cx = mejor.quad.reduce((a, p) => a + p[0], 0) / 4, cy = mejor.quad.reduce((a, p) => a + p[1], 0) / 4;
+  return { quad: mejor.quad.map(([x, y]) => [Math.min(origen.width - 1, Math.max(0, (cx + (x - cx) * 0.99) * k)),
+    Math.min(origen.height - 1, Math.max(0, (cy + (y - cy) * 0.99) * k))]) };
+}
+
+function areaPoligono(p) {
+  let a = 0;
+  for (let i = 0; i < p.length; i++) { const [x1, y1] = p[i], [x2, y2] = p[(i + 1) % p.length]; a += x1 * y2 - x2 * y1; }
+  return Math.abs(a) / 2;
+}
+
+// Envolvente convexa (cadena monótona), en sentido horario en pantalla.
+function envolvente(pts) {
+  const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cruz = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const abajo = [], arriba = [];
+  for (const q of p) { while (abajo.length >= 2 && cruz(abajo.at(-2), abajo.at(-1), q) <= 0) abajo.pop(); abajo.push(q); }
+  for (let i = p.length - 1; i >= 0; i--) { const q = p.at(i); while (arriba.length >= 2 && cruz(arriba.at(-2), arriba.at(-1), q) <= 0) arriba.pop(); arriba.push(q); }
+  return abajo.slice(0, -1).concat(arriba.slice(0, -1));
+}
+
+// El cuadrilátero de mayor área con vértices en la envolvente: las esquinas de la hoja,
+// aunque esté muy girada. Se prueban los puntos extremos en 16 direcciones.
+function mejorCuadrilatero(hull) {
+  if (hull.length < 4) return null;
+  const cand = [];
+  for (let d = 0; d < 16; d++) {
+    const a = d * Math.PI / 8, ux = Math.cos(a), uy = Math.sin(a);
+    let mejor = 0, val = -Infinity;
+    hull.forEach((q, i) => { const v = q[0] * ux + q[1] * uy; if (v > val) { val = v; mejor = i; } });
+    if (!cand.includes(mejor)) cand.push(mejor);
   }
-  if (bordes > 2 * (w + h) * 0.5) return null; // el papel ocupa toda la foto: no hace falta recortar
-  const quad = [tl, tr, br, bl];
-  // Área del cuadrilátero (fórmula del zapatero) y controles de forma.
-  let area = 0;
-  for (let i = 0; i < 4; i++) { const [x1, y1] = quad[i], [x2, y2] = quad[(i + 1) % 4]; area += x1 * y2 - x2 * y1; }
-  area = Math.abs(area) / 2;
-  if (area < n * 0.1) return null;
-  if (tamMayor / area < 0.75) return null; // la mancha no tiene forma de hoja
-  for (let i = 0; i < 4; i++) {
-    const a = quad[i], b = quad[(i + 1) % 4], c = quad[(i + 2) % 4];
-    if ((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) <= 0) return null; // no convexo
-  }
-  // De la foto chica a la original, con un pequeño margen hacia afuera.
-  const k = origen.width / w, cx = (tl[0] + tr[0] + br[0] + bl[0]) / 4, cy = (tl[1] + tr[1] + br[1] + bl[1]) / 4;
-  return quad.map(([x, y]) => [Math.min(origen.width - 1, Math.max(0, (cx + (x + 0.5 - cx) * 1.015) * k)),
-    Math.min(origen.height - 1, Math.max(0, (cy + (y + 0.5 - cy) * 1.015) * k))]);
+  cand.sort((a, b) => a - b);
+  if (cand.length < 4) return null;
+  let best = null, bestA = 0;
+  for (let a = 0; a < cand.length; a++) for (let b = a + 1; b < cand.length; b++)
+    for (let c = b + 1; c < cand.length; c++) for (let d = c + 1; d < cand.length; d++) {
+      const q = [hull.at(cand.at(a)), hull.at(cand.at(b)), hull.at(cand.at(c)), hull.at(cand.at(d))];
+      const ar = areaPoligono(q);
+      if (ar > bestA) { bestA = ar; best = q; }
+    }
+  if (!best) return null;
+  // Ordenar como arriba-izq, arriba-der, abajo-der, abajo-izq.
+  const cx = best.reduce((s, p) => s + p[0], 0) / 4, cy = best.reduce((s, p) => s + p[1], 0) / 4;
+  best.sort((p, q) => Math.atan2(p[1] - cy, p[0] - cx) - Math.atan2(q[1] - cy, q[0] - cx));
+  // Empieza por el más cercano a la esquina superior izquierda.
+  let k0 = 0, m0 = Infinity;
+  best.forEach((p, i) => { if (p[0] + p[1] < m0) { m0 = p[0] + p[1]; k0 = i; } });
+  return best.slice(k0).concat(best.slice(0, k0));
 }
 
 // Endereza el cuadrilátero `quad` de `origen` a un rectángulo (corrección de perspectiva).
@@ -296,14 +345,16 @@ async function procesarFoto(file) {
   const base = aCanvas(img, 1600);
   const fuente = aCanvas(img, 2400); // en alta resolución, para buscar el QR y enderezar
   if (img.close) img.close();
-  let recortada = null;
+  let recortada = null, completa = false;
   try {
-    const quad = detectarPapel(fuente);
-    if (quad) recortada = enderezar(fuente, quad);
+    const r = detectarPapel(fuente);
+    if (r && r.quad) recortada = enderezar(fuente, r.quad);
+    else if (r && r.completa) completa = true;
   } catch (e) { recortada = null; }
   const mejor = aclarar(recortada || base);
   return {
-    recortada: !!recortada,
+    // "Escaneada" también cuando el papel ya llenaba la foto (no hacía falta recortar).
+    recortada: !!recortada || completa,
     original: await aBlob(base), aclarada: await aBlob(mejor),
     vistaOriginal: await aBlob(aCanvas(base, 800), 0.75), vistaAclarada: await aBlob(aCanvas(mejor, 800), 0.75),
     miniOriginal: miniatura(base), miniAclarada: miniatura(mejor),
@@ -648,7 +699,7 @@ function vDatos() {
   const b = E.borrador, c = b.campos, err = b.errores || {};
   const lugares = [...new Set(E.items.map((i) => i.lugar))].slice(0, 50);
   const mini = b.editId ? b.mini : (b.usar === 'aclarada' ? b.foto.miniAclarada : b.foto.miniOriginal);
-  return `<section class="pantalla">
+  return `<section class="pantalla form-datos">
     <header class="cab">
       <button class="icono-btn plano" data-acc="volver" aria-label="Volver">${IC.atras}</button>
       <div style="flex:1"><div class="sub">${b.editId ? 'Corregir datos' : 'Paso 2 de 2'}</div><div style="font-size:18px;font-weight:700">Datos del comprobante</div></div>

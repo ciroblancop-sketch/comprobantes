@@ -197,3 +197,13 @@ a { color: var(--verde); }
 .tira-quitar::after { content: ''; position: absolute; inset: -9px; } /* zona de toque más grande */
 .tira-mas { flex-shrink: 0; width: 64px; height: 64px; border-radius: 10px; border: 1.5px dashed #6B6F65; background: transparent; color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 11px; font-weight: 600; }
 .tira-mas svg { width: 20px; height: 20px; }
+
+/* iPhone: que las casillas de dos columnas (fecha y Nº, neto e IVA) no se pisen */
+.fila2, .dos, .rubros, .tarjetas { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.fila2 > *, .campo { min-width: 0; }
+.entrada { min-width: 0; max-width: 100%; display: block; }
+input[type="date"].entrada { -webkit-appearance: none; appearance: none; line-height: 50px; padding-top: 0; padding-bottom: 0; }
+input[type="date"].entrada::-webkit-date-and-time-value { text-align: left; margin: 0; }
+input[type="date"].entrada::-webkit-calendar-picker-indicator { margin-left: auto; }
+/* En el formulario, el botón Guardar va al final (no fijo abajo), así no tapa campos con el teclado abierto */
+.pantalla.form-datos .pie { position: static; background: none; padding-top: 8px; }
