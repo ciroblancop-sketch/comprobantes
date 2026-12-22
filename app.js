@@ -3,7 +3,7 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '2.0.1';
+const VERSION = '2.1.0';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios', 'Otros'];
@@ -22,6 +22,7 @@ const IC = {
   atras: svg('<path d="M15 18l-6-6 6-6"/>'),
   camara: svg('<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3.5"/>'),
   sync: svg('<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/><path d="M3 21v-5h5"/>', 20),
+  recorte: svg('<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>', 16),
   grafico: svg('<path d="M21 12A9 9 0 1 1 12 3v9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/>', 20),
   ajustes: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>', 20),
   sinSenal: svg('<path d="M2 2l20 20"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M2 8.8a15 15 0 0 1 4.2-2.6"/><path d="M10.7 5.1A15 15 0 0 1 22 8.8"/><path d="M5 12.9a10 10 0 0 1 5.2-2.7"/><circle cx="12" cy="20" r="1"/>', 20),
@@ -201,6 +202,74 @@ function detectarPapel(origen) {
   ];
   const etiqueta = new Int32Array(n), pila = new Int32Array(n);
   let mejor = null;
+  // Evalúa una región (etiqueta === id): su forma tiene que parecerse a una hoja.
+  const evaluar = (id, tag) => {
+    const pts = []; let area = 0;
+    for (let y = 0; y < h; y++) {
+      let x0 = -1, x1 = -1;
+      for (let x = 0; x < w; x++) if (etiqueta[y * w + x] === id) { if (x0 < 0) x0 = x; x1 = x; }
+      if (x0 >= 0) { pts.push([x0, y], [x1 + 1, y]); area += x1 + 1 - x0; }
+    }
+    if (area < n * 0.08) return;
+    const quad = mejorCuadrilatero(envolvente(pts));
+    if (!quad) return;
+    const aq = areaPoligono(quad);
+    const relleno = area / aq; // 1 = la región es un cuadrilátero perfecto
+    if (relleno < 0.85 || relleno > 1.12) return;
+    // Esquinas pegadas al borde de la foto: o la hoja llena la foto, o la región se mezcló con el fondo.
+    const pegadas = quad.filter(([x, y]) => x <= 2 || y <= 2 || x >= w - 3 || y >= h - 3).length;
+    cands.push({ quad, aq, relleno, tag, pegadas });
+  };
+  const cands = [];
+
+  // Por contorno: se marcan los bordes fuertes (cambio brusco de brillo) y se rellena
+  // desde el centro de la foto hasta chocar con ellos. Sirve para hojas blancas con sombras.
+  {
+    const mag = new Float32Array(n);
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      const gx = G[i - w + 1] + 2 * G[i + 1] + G[i + w + 1] - G[i - w - 1] - 2 * G[i - 1] - G[i + w - 1];
+      const gy = G[i + w - 1] + 2 * G[i + w] + G[i + w + 1] - G[i - w - 1] - 2 * G[i - w] - G[i - w + 1];
+      mag[i] = Math.hypot(gx, gy);
+    }
+    const orden = Float32Array.from(mag).sort();
+    for (const pct of [0.92, 0.88, 0.84, 0.8, 0.75]) {
+      const t = Math.max(14, orden[Math.floor(n * pct)]);
+      const borde = new Uint8Array(n);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        if (mag[y * w + x] <= t) continue;
+        for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < h && xx >= 0 && xx < w) borde[yy * w + xx] = 1; }
+      }
+      // El fondo es lo que se alcanza desde los bordes de la foto sin cruzar un contorno;
+      // la hoja es lo que queda adentro (los recuadros impresos de la factura no molestan).
+      const fondo = new Uint8Array(n);
+      let tope = 0;
+      const sembrar = (k) => { if (!borde[k] && !fondo[k]) { fondo[k] = 1; pila[tope++] = k; } };
+      for (let x = 0; x < w; x++) { sembrar(x); sembrar((h - 1) * w + x); }
+      for (let y = 0; y < h; y++) { sembrar(y * w); sembrar(y * w + w - 1); }
+      while (tope) {
+        const k = pila[--tope], x = k % w;
+        if (x > 0) sembrar(k - 1);
+        if (x < w - 1) sembrar(k + 1);
+        if (k >= w) sembrar(k - w);
+        if (k < n - w) sembrar(k + w);
+      }
+      // La parte de adentro que toca el centro de la foto.
+      etiqueta.fill(-1);
+      const c0 = Math.floor(h / 2) * w + Math.floor(w / 2);
+      if (fondo[c0]) continue;
+      tope = 0; etiqueta[c0] = 7; pila[tope++] = c0;
+      while (tope) {
+        const k = pila[--tope], x = k % w;
+        if (x > 0 && !fondo[k - 1] && etiqueta[k - 1] === -1) { etiqueta[k - 1] = 7; pila[tope++] = k - 1; }
+        if (x < w - 1 && !fondo[k + 1] && etiqueta[k + 1] === -1) { etiqueta[k + 1] = 7; pila[tope++] = k + 1; }
+        if (k >= w && !fondo[k - w] && etiqueta[k - w] === -1) { etiqueta[k - w] = 7; pila[tope++] = k - w; }
+        if (k < n - w && !fondo[k + w] && etiqueta[k + w] === -1) { etiqueta[k + w] = 7; pila[tope++] = k + w; }
+      }
+      evaluar(7, 'contorno');
+    }
+  }
+
   for (const esPapel of mascaras) {
     const m = new Uint8Array(n); let cuenta = 0;
     for (let i = 0; i < n; i++) if (esPapel(i)) { m[i] = 1; cuenta++; }
@@ -225,27 +294,24 @@ function detectarPapel(origen) {
       act++;
     }
     if (elegida < 0) continue;
-    // Contorno por filas (izquierda y derecha de la mancha) y área contando los huecos del texto.
-    const pts = []; let area = 0;
-    for (let y = 0; y < h; y++) {
-      let x0 = -1, x1 = -1;
-      for (let x = 0; x < w; x++) if (etiqueta[y * w + x] === elegida) { if (x0 < 0) x0 = x; x1 = x; }
-      if (x0 >= 0) { pts.push([x0, y], [x1 + 1, y]); area += x1 + 1 - x0; }
-    }
-    if (area < n * 0.08) continue;
-    const quad = mejorCuadrilatero(envolvente(pts));
-    if (!quad) continue;
-    const aq = areaPoligono(quad);
-    const relleno = area / aq; // 1 = la mancha es un cuadrilátero perfecto
-    if (relleno < 0.82 || relleno > 1.12) continue;
-    if (!mejor || relleno > mejor.relleno) mejor = { quad, aq, relleno };
+    evaluar(elegida, 'brillo');
   }
+  // Se prefieren las formas que no se pegan al borde de la foto; entre ellas gana la más grande
+  // (una sombra o un pliegue achican la región, nunca la agrandan).
+  const sueltas = cands.filter((c) => c.pegadas <= 1);
+  const pool = sueltas.length ? sueltas : cands;
+  for (const c of pool) if (!mejor || c.aq > mejor.aq * 1.02 || (c.aq > mejor.aq * 0.98 && c.relleno > mejor.relleno)) mejor = c;
   if (!mejor) return null;
-  if (mejor.aq > n * 0.9) return { completa: true }; // el papel ya llena la foto
+  if (mejor.aq > n * 0.9 || (mejor.pegadas >= 3 && mejor.aq > n * 0.75)) return { completa: true }; // el papel ya llena la foto
   const k = origen.width / w;
   const cx = mejor.quad.reduce((a, p) => a + p[0], 0) / 4, cy = mejor.quad.reduce((a, p) => a + p[1], 0) / 4;
-  return { quad: mejor.quad.map(([x, y]) => [Math.min(origen.width - 1, Math.max(0, (cx + (x - cx) * 0.99) * k)),
-    Math.min(origen.height - 1, Math.max(0, (cy + (y - cy) * 0.99) * k))]) };
+  // Cada esquina se mete unos píxeles hacia adentro para no llevarse el borde del fondo.
+  const adentro = mejor.tag === 'contorno' ? 4.5 : 2;
+  return { quad: mejor.quad.map(([x, y]) => {
+    const dx = cx - x, dy = cy - y, d = Math.hypot(dx, dy) || 1;
+    const nx = x + dx / d * adentro * 1.41, ny = y + dy / d * adentro * 1.41;
+    return [Math.min(origen.width - 1, Math.max(0, nx * k)), Math.min(origen.height - 1, Math.max(0, ny * k))];
+  }) };
 }
 
 function areaPoligono(p) {
@@ -345,10 +411,10 @@ async function procesarFoto(file) {
   const base = aCanvas(img, 1600);
   const fuente = aCanvas(img, 2400); // en alta resolución, para buscar el QR y enderezar
   if (img.close) img.close();
-  let recortada = null, completa = false;
+  let recortada = null, completa = false, quad = null;
   try {
     const r = detectarPapel(fuente);
-    if (r && r.quad) recortada = enderezar(fuente, r.quad);
+    if (r && r.quad) { quad = r.quad; recortada = enderezar(fuente, r.quad); }
     else if (r && r.completa) completa = true;
   } catch (e) { recortada = null; }
   const mejor = aclarar(recortada || base);
@@ -358,9 +424,110 @@ async function procesarFoto(file) {
     original: await aBlob(base), aclarada: await aBlob(mejor),
     vistaOriginal: await aBlob(aCanvas(base, 800), 0.75), vistaAclarada: await aBlob(aCanvas(mejor, 800), 0.75),
     miniOriginal: miniatura(base), miniAclarada: miniatura(mejor),
-    canvas: mejor, fuente
+    canvas: mejor, fuente, quad
   };
 }
+
+// Vuelve a escanear una foto con las esquinas que eligió la persona.
+async function reescanear(f, quad) {
+  const recortada = enderezar(f.fuente, quad);
+  const mejor = aclarar(recortada);
+  Object.assign(f, {
+    quad, recortada: true, manual: true, canvas: mejor,
+    aclarada: await aBlob(mejor), vistaAclarada: await aBlob(aCanvas(mejor, 800), 0.75), miniAclarada: miniatura(mejor)
+  });
+}
+
+/* ---------- Ajustar bordes a mano: 4 esquinas que se arrastran con el dedo ---------- */
+const Ajuste = {
+  abrir() {
+    const b = E.borrador, f = b && b.fotos[b.sel];
+    if (!f || !f.fuente) return;
+    const W = f.fuente.width, H = f.fuente.height;
+    // Esquinas iniciales: las detectadas, o un recuadro un poco adentro de la foto.
+    const m = 0.06;
+    this.q = (f.quad || [[W * m, H * m], [W * (1 - m), H * m], [W * (1 - m), H * (1 - m)], [W * m, H * (1 - m)]]).map((p) => p.slice());
+    this.f = f; this.W = W; this.H = H; this.activa = -1;
+    const vista = aCanvas(f.fuente, 1400);
+    this.vista = vista;
+    const capa = document.createElement('div');
+    capa.id = 'ajuste';
+    capa.innerHTML = `<div class="aj-txt">Arrastrá cada esquina hasta la punta de la hoja</div>
+      <div class="aj-escena"><img alt="Foto para ajustar los bordes"><svg class="aj-svg"></svg><canvas class="aj-lupa" width="120" height="120"></canvas></div>
+      <div class="aj-botones">
+        <button class="btn osc" data-acc="ajusteToda">Toda la foto</button>
+        <button class="btn osc" data-acc="ajusteCancelar">Cancelar</button>
+        <button class="btn verde2" data-acc="ajusteListo">Listo</button>
+      </div>`;
+    document.body.appendChild(capa);
+    const img = capa.querySelector('img');
+    img.onload = () => this.dibujar();
+    img.src = vista.toDataURL('image/jpeg', 0.85);
+    const svg = capa.querySelector('svg');
+    const punto = (ev) => { const r = img.getBoundingClientRect(); return [(ev.clientX - r.left) / r.width * W, (ev.clientY - r.top) / r.height * H]; };
+    svg.addEventListener('pointerdown', (ev) => {
+      const r = img.getBoundingClientRect(), k = r.width / W;
+      const [x, y] = punto(ev);
+      let mejor = -1, dmin = 44 / k; // se agarra la esquina más cercana a menos de 44 px
+      this.q.forEach(([qx, qy], i) => { const d = Math.hypot(qx - x, qy - y); if (d < dmin) { dmin = d; mejor = i; } });
+      this.activa = mejor;
+      if (mejor >= 0) { ev.preventDefault(); try { svg.setPointerCapture(ev.pointerId); } catch (e) { /* sin captura */ } this.mover(ev); }
+    });
+    svg.addEventListener('pointermove', (ev) => { if (this.activa >= 0) { ev.preventDefault(); this.mover(ev); } });
+    const soltar = () => { this.activa = -1; this.dibujar(); };
+    svg.addEventListener('pointerup', soltar); svg.addEventListener('pointercancel', soltar);
+    this.punto = punto;
+    this.onResize = () => this.dibujar();
+    window.addEventListener('resize', this.onResize);
+  },
+  mover(ev) {
+    let [x, y] = this.punto(ev);
+    x = Math.max(0, Math.min(this.W, x)); y = Math.max(0, Math.min(this.H, y));
+    this.q[this.activa] = [x, y];
+    this.dibujar(ev);
+  },
+  dibujar(ev) {
+    const capa = document.getElementById('ajuste'); if (!capa) return;
+    const img = capa.querySelector('img'), svg = capa.querySelector('svg'), lupa = capa.querySelector('.aj-lupa');
+    const r = img.getBoundingClientRect(), k = r.width / this.W;
+    svg.setAttribute('width', r.width); svg.setAttribute('height', r.height);
+    svg.style.left = img.offsetLeft + 'px'; svg.style.top = img.offsetTop + 'px';
+    const pts = this.q.map(([x, y]) => [x * k, y * k]);
+    const poly = pts.map((p) => p.join(',')).join(' ');
+    svg.innerHTML = `<polygon points="${poly}" fill="rgba(127,209,139,0.18)" stroke="#7FD18B" stroke-width="2"/>` +
+      pts.map(([x, y], i) => `<circle cx="${x}" cy="${y}" r="${i === this.activa ? 16 : 13}" fill="rgba(20,22,19,0.35)" stroke="#fff" stroke-width="3"/>`).join('');
+    // Lupa: muestra ampliada la zona de la esquina que se está moviendo.
+    if (this.activa >= 0 && ev) {
+      const [qx, qy] = this.q[this.activa];
+      const vk = this.vista.width / this.W, z = 2.5, L = 120;
+      const ctx = lupa.getContext('2d');
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, L, L);
+      ctx.drawImage(this.vista, qx * vk - L / z / 2, qy * vk - L / z / 2, L / z, L / z, 0, 0, L, L);
+      ctx.strokeStyle = '#7FD18B'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(L / 2, 0); ctx.lineTo(L / 2, L); ctx.moveTo(0, L / 2); ctx.lineTo(L, L / 2); ctx.stroke();
+      const px = pts[this.activa];
+      lupa.style.display = 'block';
+      lupa.style.left = Math.max(4, Math.min(r.width - L - 4, px[0] - L / 2)) + img.offsetLeft + 'px';
+      lupa.style.top = (px[1] - L - 40 < 0 ? px[1] + 40 : px[1] - L - 40) + img.offsetTop + 'px';
+    } else lupa.style.display = 'none';
+  },
+  cerrar() {
+    const c = document.getElementById('ajuste'); if (c) c.remove();
+    window.removeEventListener('resize', this.onResize);
+    this.f = null; this.vista = null;
+  },
+  async listo() {
+    const f = this.f, q = this.q;
+    if (areaPoligono(q) < this.W * this.H * 0.03) { toast('Las esquinas quedaron muy juntas. Abrilas hasta las puntas de la hoja.'); return; }
+    const capa = document.getElementById('ajuste');
+    if (capa) capa.querySelector('.aj-txt').textContent = 'Enderezando…';
+    await new Promise((r) => setTimeout(r, 30));
+    await reescanear(f, q);
+    this.cerrar();
+    E.borrador.usar = 'aclarada';
+    render();
+    toast('Bordes ajustados.');
+  }
+};
 
 /* ---------- QR de factura electrónica (ARCA/AFIP) ---------- */
 // Tipos de comprobante de ARCA que corresponden a las opciones de la app.
@@ -577,6 +744,7 @@ function ir(vista, extra = {}) {
 }
 window.addEventListener('popstate', () => {
   if (document.getElementById('escaner')) { Escaner.cerrar(); history.pushState({ vista: E.vista }, ''); return; }
+  if (document.getElementById('ajuste')) { Ajuste.cerrar(); history.pushState({ vista: E.vista }, ''); return; }
   const atras = { foto: 'inicio', datos: 'foto', guardado: 'inicio', todos: 'inicio', detalle: 'todos', ajustes: 'inicio', estadisticas: 'inicio' };
   if (E.vista === 'inicio') return;
   let dest = atras[E.vista] || 'inicio';
@@ -649,7 +817,7 @@ function vFoto() {
   if (f && b.procesando !== b.sel) {
     const url = objUrl(b.usar === 'aclarada' ? f.vistaAclarada : f.vistaOriginal);
     visor = `<img src="${url}" alt="Foto ${b.sel + 1} del comprobante">
-      ${b.usar === 'aclarada' ? `<div class="chip" style="color:#fff">${IC.sol} ${f.recortada ? 'Escaneada: recortada y aclarada' : 'Aclarada (no se encontró el borde del ticket)'}</div>` : ''}`;
+      ${b.usar === 'aclarada' ? `<div class="chip" style="color:#fff">${IC.sol} ${f.manual ? 'Escaneada con tus bordes' : f.recortada ? 'Escaneada: recortada y aclarada' : 'No se encontró el borde: tocá Ajustar bordes'}</div>` : ''}`;
   }
   const n = b ? b.fotos.length : 0, hay = !!(b && b.foto);
   const tiras = hay ? `<div class="tira" role="group" aria-label="Fotos del comprobante">
@@ -665,7 +833,8 @@ function vFoto() {
       <button class="icono-btn plano" data-acc="volver" aria-label="Volver">${IC.atras}</button>
       <div style="flex:1"><div class="sub">Paso 1 de 2</div><div style="font-size:18px;font-weight:700">${n > 1 ? `Revisá las fotos (${b.sel + 1} de ${n})` : 'Revisá la foto'}</div></div>
     </header>
-    <div class="visor">${visor}</div>
+    <div class="visor">${visor}
+      ${f && f.fuente && b.procesando !== b.sel ? `<button class="aj-abrir" data-acc="ajustarBordes">${IC.recorte} Ajustar bordes</button>` : ''}</div>
     ${tiras}
     ${hay ? `<div class="segmento" role="group" aria-label="Versión de las fotos">
       <button data-acc="usar" data-arg="original" aria-pressed="${b.usar === 'original'}">Original</button>
@@ -1022,6 +1191,10 @@ const A = {
   },
 
   cerrarEscaner() { Escaner.cerrar(); },
+  ajustarBordes() { Ajuste.abrir(); },
+  ajusteCancelar() { Ajuste.cerrar(); },
+  ajusteToda() { Ajuste.q = [[0, 0], [Ajuste.W, 0], [Ajuste.W, Ajuste.H], [0, Ajuste.H]]; Ajuste.dibujar(); },
+  ajusteListo() { Ajuste.listo(); },
   releer() { const b = E.borrador; if (b) { b.ia = null; autocompletar(b); } },
 
   usarFoto() { ir('datos'); },
@@ -1256,8 +1429,12 @@ $('#camara').addEventListener('change', async (ev) => {
     const f = await procesarFoto(file);
     b.fotos[idx] = f; b.sel = idx;
     // Para no llenar la memoria del teléfono, la copia en alta resolución queda solo en la principal.
-    b.fotos.forEach((x, i) => { if (i > 0 && i !== idx && x) x.fuente = null; });
-    if (idx > 0) f.fuente = f.fuente && aCanvas(f.fuente, 1600);
+    if (idx > 0 && f.fuente && Math.max(f.fuente.width, f.fuente.height) > 1600) {
+      // Las fotos extra guardan su copia grande a 1600 para no llenar la memoria del teléfono.
+      const kk = 1600 / Math.max(f.fuente.width, f.fuente.height);
+      f.fuente = aCanvas(f.fuente, 1600);
+      if (f.quad) f.quad = f.quad.map(([x, y]) => [x * kk, y * kk]);
+    }
   } catch (e) {
     toast('No se pudo abrir la foto. Probá sacarla de nuevo.');
   }
