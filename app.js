@@ -3,13 +3,16 @@
    Guarda todo en el teléfono (IndexedDB) y lo envía a Google Sheets
    (vía Apps Script) cuando hay señal. */
 
-const VERSION = '1.9.0';
+const VERSION = '2.0.0';
 const TIPOS = ['Factura A', 'Factura B', 'Factura C', 'Ticket', 'Recibo'];
 const RUBROS = ['Personal', 'Veterinario', 'Combustible', 'Animales domésticos', 'Mantenimiento ganadero',
   'Pileta', 'Casa principal', 'Internet', 'Teléfono', 'Mantenimiento general', 'Empleados', 'Empleados temporarios', 'Otros'];
 // "Otros" se guarda con su detalle, por ejemplo "Otros: Semillas".
 const esOtros = (r) => /^Otros(:|$)/.test(r || '');
 const detalleOtros = (r) => String(r || '').replace(/^Otros:?\s*/, '');
+// Cada campo tiene sus propios gastos: en la planilla, una hoja por campo.
+const CAMPOS = ['La Itala', 'San Joaquín'];
+const campoActual = () => cfg.get().campo || '';
 const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
 const DIAS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
 
@@ -484,6 +487,7 @@ async function autocompletar(b) {
       const poner = (k, v) => { if (v != null && v !== '' && !toc[k] && !b.qrLeido) { campos[k] = v; b.marcas[k] = true; } };
       poner('lugar', d.lugar); poner('tipo', d.tipo); poner('fecha', d.fecha && d.fecha <= hoyISO() ? d.fecha : null);
       poner('nro', d.nro); poner('monto', d.monto ? montoTexto(d.monto) : null); poner('rubro', d.rubro);
+      poner('neto', d.neto ? montoTexto(d.neto) : null); poner('iva', d.iva ? montoTexto(d.iva) : null);
       b.ia = 'listo';
     }
   } catch (e) {
@@ -503,10 +507,14 @@ const E = {
 async function recargar() {
   const todos = await DB.todos();
   // Los que se están borrando ya no se muestran; quedan solo para avisarle a la planilla.
-  E.items = todos.filter((i) => i.estado !== 'borrando').sort((a, b) => (b.fecha + b.creado).localeCompare(a.fecha + a.creado));
+  E.todos = todos.filter((i) => i.estado !== 'borrando').sort((a, b) => (b.fecha + b.creado).localeCompare(a.fecha + a.creado));
+  // En pantalla, solo los del campo elegido en Ajustes.
+  const campo = campoActual();
+  E.items = E.todos.filter((i) => (i.campo || '') === campo);
   E.borrandos = todos.filter((i) => i.estado === 'borrando');
 }
-const pendientes = () => E.items.filter((i) => i.estado === 'pendiente');
+// Para enviar se usan los pendientes de todos los campos.
+const pendientes = () => (E.todos || []).filter((i) => i.estado === 'pendiente');
 
 function objUrl(blob) { const u = URL.createObjectURL(blob); E.urls.push(u); return u; }
 
@@ -535,7 +543,7 @@ function vInicio() {
   const [y, m] = mes.split('-');
   return `<section class="pantalla">
     <header class="cab-inicio">
-      <div><div class="sub">${MESES[+m - 1].replace(/^./, (c) => c.toUpperCase())} ${y}</div><h1>Comprobantes</h1></div>
+      <div><div class="sub">${campoActual() ? `<strong style="color:var(--verde)">${esc(campoActual())}</strong> · ` : ''}${MESES[+m - 1].replace(/^./, (c) => c.toUpperCase())} ${y}</div><h1>Comprobantes</h1></div>
       <div style="display:flex;gap:6px;flex-shrink:0">
         <button class="icono-btn" data-acc="sincronizar" aria-label="Sincronizar con la planilla"><span class="${E.enviando || E.trayendo ? 'girando' : ''}" style="display:flex">${IC.sync}</span></button>
         <button class="icono-btn" data-acc="ir" data-arg="estadisticas" aria-label="Estadísticas">${IC.grafico}</button>
@@ -558,6 +566,7 @@ function vInicio() {
 }
 
 function avisoEstado() {
+  if (!campoActual()) return `<div class="aviso ambar">${IC.alerta}<div><strong>Elegí el campo</strong> (La Itala o San Joaquín) para empezar a cargar.</div><button class="accion" data-acc="ir" data-arg="ajustes">Elegir</button></div>`;
   const n = pendientes().length;
   if (!n && (E.borrandos || []).length && E.errorEnvio) return `<div class="aviso ambar">${IC.alerta}<div>No se pudo borrar de la planilla. ${esc(E.errorEnvio)}</div><button class="accion" data-acc="sincronizar">Reintentar</button></div>`;
   if (!n) return '';
@@ -666,9 +675,18 @@ function vDatos() {
           ${err.nro ? `<div class="error">${err.nro}</div>` : ''}</div>
       </div>
       <div class="campo">
-        <label for="f-monto">Monto total${tagIA(b, 'monto')}</label>
+        ${c.tipo === 'Factura A' ? `<div class="fila2" style="margin-bottom:14px">
+          <div class="campo"><label for="f-neto">Neto (sin IVA)${tagIA(b, 'neto')}</label>
+            <input class="entrada${claseIA(b, 'neto')}" id="f-neto" data-campo="neto" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(c.neto || '')}">
+            ${err.neto ? `<div class="error">${err.neto}</div>` : ''}</div>
+          <div class="campo"><label for="f-iva">IVA${tagIA(b, 'iva')}</label>
+            <input class="entrada${claseIA(b, 'iva')}" id="f-iva" data-campo="iva" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(c.iva || '')}">
+            ${err.iva ? `<div class="error">${err.iva}</div>` : ''}</div>
+        </div>` : ''}
+        <label for="f-monto">${c.tipo === 'Factura A' ? 'Total' : 'Monto total'}${tagIA(b, 'monto')}</label>
         <div class="monto-caja${claseIA(b, 'monto')}"><span>$</span><input id="f-monto" data-campo="monto" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${esc(c.monto)}"></div>
         ${err.monto ? `<div class="error">${err.monto}</div>` : ''}
+        ${c.tipo === 'Factura A' ? avisoSuma(c) : ''}
       </div>
       <fieldset class="grupo"><legend>Rubro${tagIA(b, 'rubro')}</legend>
         <div class="rubros">${RUBROS.map((r) => `<button type="button" class="rubro-btn" data-acc="elegir" data-campo="rubro" data-arg="${r}" aria-pressed="${c.rubro === r}" ${c.rubro === r && (b.marcas || {}).rubro ? 'data-ia="1"' : ''}>${r}</button>`).join('')}</div>
@@ -716,7 +734,9 @@ function resumen(i) {
     <div class="r"><span>Fecha</span><span>${fechaCorta(i.fecha)}</span></div>
     <div class="r"><span>Nº</span><span>${esc(i.nro || '—')}</span></div>
     <div class="r"><span>Rubro</span><span>${esc(i.rubro || '—')}</span></div>
-    <div class="r total"><span>Monto</span><span>${i.monto ? pesos(i.monto) : 'Sin monto'}</span></div>
+    ${i.neto || i.iva ? `<div class="r" style="border-top:1px solid var(--borde-suave);padding-top:10px"><span>Neto</span><span>${i.neto ? pesos(i.neto) : '—'}</span></div>
+    <div class="r"><span>IVA</span><span>${i.iva ? pesos(i.iva) : '—'}</span></div>` : ''}
+    <div class="r total"><span>${i.neto || i.iva ? 'Total' : 'Monto'}</span><span>${i.monto ? pesos(i.monto) : 'Sin monto'}</span></div>
   </div>`;
 }
 
@@ -793,6 +813,10 @@ function vAjustes() {
       <h1>Ajustes</h1>
     </header>
     <div class="form">
+      <fieldset class="grupo"><legend>Campo</legend>
+        <div class="dos">${CAMPOS.map((cp) => `<button type="button" class="chip-btn campo-btn" data-acc="elegirCampo" data-arg="${cp}" aria-pressed="${c.campo === cp}">${cp}</button>`).join('')}</div>
+        <div class="ayuda" style="margin-top:6px">Los comprobantes se guardan en la hoja de este campo. Cada campo ve solo sus gastos.</div>
+      </fieldset>
       <p class="ayuda" style="font-size:14px;line-height:1.5;margin:0">Para que los comprobantes lleguen a la planilla, pegá acá la dirección del puente de Apps Script y la clave que pusiste en el código.</p>
       <div class="campo"><label for="a-url">Dirección del puente (URL)</label>
         <input class="entrada" id="a-url" type="url" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(c.url || '')}" autocomplete="off"></div>
@@ -802,7 +826,7 @@ function vAjustes() {
       <button class="btn sec" data-acc="probar">Probar conexión</button>
       <button class="btn sec" data-acc="traer">Traer comprobantes de la planilla</button>
       <div id="diag" hidden style="background:#fff;border:1px solid var(--borde);border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.45"></div>
-      <p class="ayuda">Comprobantes en el teléfono: ${E.items.length} (${pendientes().length} sin enviar) · versión ${VERSION}</p>
+      <p class="ayuda">Comprobantes de ${esc(c.campo || 'este campo')} en el teléfono: ${E.items.length} (${pendientes().length} sin enviar en total) · versión ${VERSION}</p>
     </div>
     <div class="pie"><button class="btn prim" data-acc="guardarAjustes">Guardar</button></div>
   </section>`;
@@ -913,7 +937,10 @@ const A = {
   ir: (el) => ir(el.dataset.arg),
   volver: () => history.back(),
 
-  nuevaFoto() { E.modoCamara = 'nueva'; const inp = $('#camara'); inp.value = ''; inp.click(); },
+  nuevaFoto() {
+    if (!campoActual()) { toast('Primero elegí el campo en Ajustes.'); ir('ajustes'); return; }
+    E.modoCamara = 'nueva'; const inp = $('#camara'); inp.value = ''; inp.click();
+  },
   agregarFoto() { E.modoCamara = 'agregar'; const inp = $('#camara'); inp.value = ''; inp.click(); },
   sacarDeNuevo() { E.modoCamara = E.borrador && E.borrador.fotos.length > 1 ? 'reemplazar' : 'nueva'; const inp = $('#camara'); inp.value = ''; inp.click(); },
   verFoto(el) { E.borrador.sel = Number(el.dataset.arg); render(); },
@@ -966,6 +993,11 @@ const A = {
     else if (c.fecha > hoyISO()) err.fecha = 'La fecha no puede ser futura.';
     if (c.nro.trim() && !/^\d{1,4}$/.test(c.nro.trim())) err.nro = 'Solo números (los últimos 4).';
     if (montoTxt && (isNaN(monto) || monto < 0)) err.monto = 'El monto no es válido.';
+    let neto = 0, iva = 0;
+    if (c.tipo === 'Factura A') {
+      if (String(c.neto || '').trim()) { neto = parseMonto(c.neto); if (isNaN(neto) || neto < 0) err.neto = 'No es válido.'; }
+      if (String(c.iva || '').trim()) { iva = parseMonto(c.iva); if (isNaN(iva) || iva < 0) err.iva = 'No es válido.'; }
+    }
     const otro = (c.rubroOtro || '').trim().replace(/^./, (x) => x.toUpperCase());
     const rubro = c.rubro === 'Otros' ? (otro ? `Otros: ${otro}` : 'Otros') : (c.rubro || '');
     b.errores = err;
@@ -977,19 +1009,20 @@ const A = {
 
     if (b.editId) {
       const it = await DB.uno(b.editId);
-      Object.assign(it, { tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, rubro });
+      Object.assign(it, { tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, neto, iva, rubro });
       await DB.guardar(it); await recargar();
       E.borrador = null; toast('Cambios guardados.');
       history.back(); return;
     }
     const ac = b.usar === 'aclarada';
     const it = {
-      id: uid(), tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, rubro,
+      id: uid(), tipo: c.tipo, lugar, fecha: c.fecha, nro, monto, neto, iva, rubro,
       foto: ac ? b.foto.aclarada : b.foto.original,
       vista: ac ? b.foto.vistaAclarada : b.foto.vistaOriginal,
       mini: ac ? b.foto.miniAclarada : b.foto.miniOriginal,
       fotosExtra: b.fotos.slice(1).filter(Boolean).map((f) => (ac ? f.aclarada : f.original)),
       vistasExtra: b.fotos.slice(1).filter(Boolean).map((f) => (ac ? f.vistaAclarada : f.vistaOriginal)),
+      campo: campoActual(),
       estado: 'pendiente', creado: new Date().toISOString()
     };
     await DB.guardar(it); await recargar();
@@ -1003,7 +1036,7 @@ const A = {
 
   async editar(el) {
     const i = await DB.uno(el.dataset.arg);
-    E.borrador = { editId: i.id, mini: i.mini, campos: { tipo: i.tipo, lugar: i.lugar, fecha: i.fecha, nro: ultimos4(i.nro), monto: montoTexto(i.monto), rubro: esOtros(i.rubro) ? 'Otros' : i.rubro, rubroOtro: esOtros(i.rubro) ? detalleOtros(i.rubro) : '' } };
+    E.borrador = { editId: i.id, mini: i.mini, campos: { tipo: i.tipo, lugar: i.lugar, fecha: i.fecha, nro: ultimos4(i.nro), monto: montoTexto(i.monto), neto: i.neto ? montoTexto(i.neto) : '', iva: i.iva ? montoTexto(i.iva) : '', rubro: esOtros(i.rubro) ? 'Otros' : i.rubro, rubroOtro: esOtros(i.rubro) ? detalleOtros(i.rubro) : '' } };
     ir('datos');
   },
 
@@ -1050,8 +1083,16 @@ const A = {
   sincronizar: () => sincronizar(true),
   traer: () => traerPlanilla(true),
 
+  async elegirCampo(el) {
+    const actual = campoActual(), nuevo = el.dataset.arg;
+    if (actual && actual !== nuevo && !confirm(`¿Cambiar de ${actual} a ${nuevo}? Desde ahora los comprobantes se cargan en ${nuevo} y vas a ver solo los gastos de ese campo.`)) return;
+    cfg.set({ ...cfg.get(), campo: nuevo });
+    await recargar(); render();
+    toast(`Campo: ${nuevo}.`);
+    if (E.items.length === 0) traerPlanilla(false);
+  },
   guardarAjustes() {
-    cfg.set({ url: limpiarUrl($('#a-url').value), clave: $('#a-clave').value.trim() }); E.versionPuente = null;
+    cfg.set({ ...cfg.get(), url: limpiarUrl($('#a-url').value), clave: $('#a-clave').value.trim() }); E.versionPuente = null;
     toast('Ajustes guardados.'); E.errorEnvio = ''; ir('inicio'); sincronizar();
   },
 
@@ -1106,12 +1147,33 @@ document.addEventListener('input', (ev) => {
   }
 });
 document.addEventListener('focusout', (ev) => {
-  const t = ev.target;
-  if (t.dataset?.campo === 'monto' && E.borrador) {
-    const n = parseMonto(t.value);
-    if (!isNaN(n)) { t.value = montoTexto(n); E.borrador.campos.monto = t.value; }
+  const t = ev.target, b = E.borrador;
+  const k = t.dataset?.campo;
+  if (!b || !['monto', 'neto', 'iva'].includes(k)) return;
+  const n = parseMonto(t.value);
+  if (!isNaN(n)) { t.value = montoTexto(n); b.campos[k] = t.value; }
+  // Se actualizan los campos sin redibujar, para no perder el toque en otro botón.
+  if (b.campos.tipo === 'Factura A' && completarFacturaA(b)) {
+    [['f-neto', 'neto'], ['f-iva', 'iva'], ['f-monto', 'monto']].forEach(([id, campo]) => { const el = document.getElementById(id); if (el) el.value = b.campos[campo] || ''; });
   }
+  const av = $('#aviso-suma'); if (av) av.outerHTML = avisoSuma(b.campos);
 });
+
+// Factura A: con dos de los tres importes, la app calcula el que falta (total = neto + IVA).
+function completarFacturaA(b) {
+  const c = b.campos, v = (x) => { const n = parseMonto(x); return isNaN(n) ? null : n; };
+  const neto = v(c.neto), iva = v(c.iva), total = v(c.monto);
+  const r2 = (x) => Math.round(x * 100) / 100;
+  if (neto != null && total != null && iva == null && total >= neto) { c.iva = montoTexto(r2(total - neto)); return true; }
+  if (neto != null && iva != null && total == null) { c.monto = montoTexto(r2(neto + iva)); return true; }
+  if (iva != null && total != null && neto == null && total >= iva) { c.neto = montoTexto(r2(total - iva)); return true; }
+  return false;
+}
+function avisoSuma(c) {
+  const neto = parseMonto(c.neto), iva = parseMonto(c.iva), total = parseMonto(c.monto);
+  if ([neto, iva, total].some((x) => isNaN(x)) || Math.abs(neto + iva - total) <= 1) return '<div id="aviso-suma"></div>';
+  return `<div id="aviso-suma" class="error" style="color:var(--ambar)">Ojo: neto + IVA da ${pesos(neto + iva)} y el total es ${pesos(total)}. Revisalos.</div>`;
+}
 
 // Un comprobante puede tener hasta MAX_FOTOS fotos (tickets largos, facturas de varias hojas).
 // b.fotos es la lista; b.foto es siempre la primera (la principal).
@@ -1210,7 +1272,7 @@ async function sincronizar(manual = false) {
   let enviados = 0, borrados = 0;
   for (const b of borr) {
     try {
-      const r = await enviarAlPuente(c.url, { accion: 'borrar', clave: c.clave, id: b.id });
+      const r = await enviarAlPuente(c.url, { accion: 'borrar', clave: c.clave, id: b.id, campo: b.campo || '' });
       if (!r.ok) { E.errorEnvio = errorDelPuente(r); break; }
       await DB.borrar(b.id); borrados++;
     } catch (e) {
@@ -1226,15 +1288,19 @@ async function sincronizar(manual = false) {
       if (extras.length && (await versionPuente(c)) < 5) {
         E.errorEnvio = 'Para enviar comprobantes con varias fotos hay que actualizar el puente.'; break;
       }
+      if ((it.campo || it.neto || it.iva) && (await versionPuente(c)) < 6) {
+        E.errorEnvio = 'Hay que actualizar el puente para separar los gastos por campo.'; break;
+      }
       const fotosExtra = [];
       for (const f of extras) fotosExtra.push(await aBase64(f));
       const r = await enviarAlPuente(c.url, {
         accion: 'guardar', clave: c.clave, id: it.id, tipo: it.tipo, lugar: it.lugar, fecha: it.fecha,
-        nro: it.nro, monto: it.monto, rubro: it.rubro, creado: it.creado, foto: await aBase64(it.foto), fotosExtra
+        nro: it.nro, monto: it.monto, neto: it.neto || 0, iva: it.iva || 0, rubro: it.rubro, campo: it.campo || '',
+        creado: it.creado, foto: await aBase64(it.foto), fotosExtra
       });
       if (!r.ok) { E.errorEnvio = errorDelPuente(r); break; }
       // Si lo borraron mientras se enviaba, se borra también de la planilla.
-      if (!(await DB.uno(it.id))) { await enviarAlPuente(c.url, { accion: 'borrar', clave: c.clave, id: it.id }); continue; }
+      if (!(await DB.uno(it.id))) { await enviarAlPuente(c.url, { accion: 'borrar', clave: c.clave, id: it.id, campo: it.campo || '' }); continue; }
       it.estado = 'enviado'; it.enviado = new Date().toISOString(); it.fotoUrl = r.fotoUrl || ''; it.foto = null;
       it.fotosExtraUrls = r.fotosExtra || []; it.fotosExtra = null;
       await DB.guardar(it); enviados++;
@@ -1260,17 +1326,20 @@ async function traerPlanilla(avisar = true) {
   if (E.enviando || E.trayendo) return;
   E.trayendo = true; refrescar();
   try {
-    const r = await enviarAlPuente(c.url, { accion: 'listar', clave: c.clave });
+    if (!c.campo) { if (avisar) toast('Primero elegí el campo en Ajustes.'); return; }
+    if ((await versionPuente(c)) < 6) { if (avisar) toast('Hay que actualizar el puente para trabajar con los dos campos.'); return; }
+    const r = await enviarAlPuente(c.url, { accion: 'listar', clave: c.clave, campo: c.campo });
     if (!r.ok) { toast(errorDelPuente(r)); return; }
     const remotos = new Map(r.items.map((x) => [x.id, x]));
     const locales = await DB.todos();
     const idsLocales = new Set(locales.map((x) => x.id));
     let nuevos = 0, cambiados = 0, quitados = 0;
     for (const it of locales) {
-      if (it.estado !== 'enviado') continue;
+      // Solo se compara con los de este campo (y los viejos, de antes de separar por campo).
+      if (it.estado !== 'enviado' || (it.campo && it.campo !== c.campo)) continue;
       const rem = remotos.get(it.id);
       if (!rem) { await DB.borrar(it.id); quitados++; continue; }
-      const campos = ['fecha', 'tipo', 'lugar', 'nro', 'monto', 'rubro'];
+      const campos = ['fecha', 'tipo', 'lugar', 'nro', 'monto', 'neto', 'iva', 'rubro', 'campo'];
       if (campos.some((k) => it[k] !== rem[k]) || (rem.fotoUrl && it.fotoUrl !== rem.fotoUrl)) {
         campos.forEach((k) => { it[k] = rem[k]; });
         if (rem.fotoUrl) it.fotoUrl = rem.fotoUrl;
@@ -1281,7 +1350,7 @@ async function traerPlanilla(avisar = true) {
     for (const rem of r.items) {
       if (idsLocales.has(rem.id)) continue;
       const cuando = rem.cargado || new Date().toISOString();
-      await DB.guardar({ ...rem, mini: '', foto: null, vista: null, estado: 'enviado', creado: cuando, enviado: cuando });
+      await DB.guardar({ ...rem, campo: rem.campo || c.campo, mini: '', foto: null, vista: null, estado: 'enviado', creado: cuando, enviado: cuando });
       nuevos++;
     }
     await recargar();

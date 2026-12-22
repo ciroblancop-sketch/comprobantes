@@ -1,8 +1,9 @@
 /**
  * PUENTE entre la app "Comprobantes" y esta planilla.
  *
- * Qué hace: recibe cada comprobante que manda la app, guarda la foto
- * en Drive (carpeta Comprobantes / año / mes) y agrega una fila acá.
+ * Qué hace: recibe cada comprobante que manda la app, guarda las fotos
+ * en Drive (carpeta Comprobantes / campo / año / mes) y agrega una fila
+ * en la hoja de su campo (La Itala o San Joaquín).
  *
  * 1) Cambiá la CLAVE de abajo por una palabra secreta tuya.
  * 2) Elegí la función "configurar" arriba y tocá ▶ Ejecutar (acepta los permisos).
@@ -12,7 +13,7 @@
  *    junto con la misma CLAVE.
  */
 
-const VERSION_PUENTE = 5;
+const VERSION_PUENTE = 6;
 const CLAVE = 'CAMBIAR-ESTA-CLAVE';
 
 // Lectura de fotos con IA (Gemini). Sacá una clave gratis en https://aistudio.google.com/apikey
@@ -20,10 +21,12 @@ const CLAVE = 'CAMBIAR-ESTA-CLAVE';
 const GEMINI_CLAVE = '';
 // Modelos a probar en orden (si uno deja de existir, se usa el siguiente).
 const GEMINI_MODELOS = ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
-const HOJA = 'Comprobantes';
+
+// Cada campo tiene su propia hoja (y su propia carpeta de fotos). Los gastos no se mezclan.
+const CAMPOS = ['La Itala', 'San Joaquín'];
+const HOJA_VIEJA = 'Comprobantes'; // la de antes de separar por campo: se deja como está
 const CARPETA = 'Comprobantes';
-const COLUMNAS = ['Fecha', 'Tipo de comprobante', 'Nombre / lugar', 'Nº de ticket', 'Monto', 'Rubro', 'Foto', 'Cargado el', 'ID', 'Más fotos'];
-const COL_FOTO = 7, COL_ID = 9, COL_MAS = 10; // la columna ID va oculta
+const COLUMNAS = ['Fecha', 'Tipo de comprobante', 'Nombre / lugar', 'Nº de ticket', 'Neto', 'IVA', 'Total', 'Rubro', 'Foto', 'Más fotos', 'Cargado el', 'ID'];
 const MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
 
 function doPost(e) {
@@ -33,10 +36,10 @@ function doPost(e) {
     if (!recibida || recibida !== esperada) {
       return responder({ ok: false, error: 'clave', largoRecibido: recibida.length, largoEsperado: esperada.length });
     }
-    if (d.accion === 'ping') return responder({ ok: true, version: VERSION_PUENTE });
+    if (d.accion === 'ping') return responder({ ok: true, version: VERSION_PUENTE, campos: CAMPOS });
     if (d.accion === 'guardar') return responder(guardar(d));
     if (d.accion === 'borrar') return responder(borrar(d));
-    if (d.accion === 'listar') return responder(listar());
+    if (d.accion === 'listar') return responder(listar(d));
     if (d.accion === 'leerFoto') return responder(leerFoto(d));
     return responder({ ok: false, error: 'Acción desconocida' });
   } catch (err) {
@@ -52,74 +55,69 @@ function guardar(d) {
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
-    const hoja = obtenerHoja();
+    const hoja = hojaDe(d.campo);
+    const col = columnas(hoja);
 
     // Si ya llegó (por ejemplo, la señal se cortó y la app reintentó), no lo duplica.
-    const ultima = hoja.getLastRow();
-    if (ultima > 1) {
-      const ids = hoja.getRange(2, COL_ID, ultima - 1, 1).getValues();
-      for (let i = 0; i < ids.length; i++) {
-        if (ids[i][0] === d.id) {
-          const link = hoja.getRange(i + 2, COL_FOTO).getFormula().match(/"(https:[^"]+)"/);
-          return { ok: true, repetido: true, fotoUrl: link ? link[1] : '', fotosExtra: linksDe(hoja.getRange(i + 2, COL_MAS)) };
-        }
-      }
-    }
+    const fila0 = buscarFila(hoja, col, d.id);
+    if (fila0) return { ok: true, repetido: true, fotoUrl: fotoDe(hoja, col, fila0), fotosExtra: col.mas ? linksDe(hoja.getRange(fila0, col.mas)) : [] };
 
     const [y, m, dd] = String(d.fecha).split('-').map(Number);
-    const fecha = new Date(y, m - 1, dd);
-
     let fotoUrl = '';
     const extras = [];
     const base = Utilities.formatString('%s_%s_%s_%s', d.fecha, limpiar(d.rubro), limpiar(d.lugar).slice(0, 40), Math.round(Number(d.monto) || 0));
     if (d.foto) {
-      const carpeta = carpetaDelMes(y, m);
+      const carpeta = carpetaDelMes(d.campo, y, m);
       fotoUrl = carpeta.createFile(Utilities.newBlob(Utilities.base64Decode(d.foto), 'image/jpeg', base + '.jpg')).getUrl();
       (d.fotosExtra || []).slice(0, 4).forEach(function (f, k) {
         extras.push(carpeta.createFile(Utilities.newBlob(Utilities.base64Decode(f), 'image/jpeg', base + '_' + (k + 2) + '.jpg')).getUrl());
       });
     }
 
-    hoja.appendRow([
-      fecha,
-      texto(d.tipo),
-      texto(d.lugar),
-      texto(d.nro),
-      Number(d.monto) || '',
-      texto(d.rubro),
-      fotoUrl ? '=HYPERLINK("' + fotoUrl + '","Ver foto")' : '',
-      new Date(),
-      d.id,
-      ''
-    ]);
-    const fila = hoja.getLastRow();
-    if (extras.length) hoja.getRange(fila, COL_MAS).setRichTextValue(textoConLinks(extras));
-    hoja.getRange(fila, 1).setNumberFormat('dd/MM/yyyy');
-    hoja.getRange(fila, 5).setNumberFormat('"$" #,##0.00');
-    hoja.getRange(fila, 8).setNumberFormat('dd/MM/yyyy HH:mm');
+    // La fila se arma por el nombre de cada columna, así sirve aunque la hoja tenga otro orden.
+    const fila = new Array(col.ancho).fill('');
+    const poner = function (c, v) { if (c) fila[c - 1] = v; };
+    poner(col.fecha, new Date(y, m - 1, dd));
+    poner(col.tipo, texto(d.tipo));
+    poner(col.lugar, texto(d.lugar));
+    poner(col.nro, texto(d.nro));
+    poner(col.neto, Number(d.neto) || '');
+    poner(col.iva, Number(d.iva) || '');
+    poner(col.total, Number(d.monto) || '');
+    poner(col.rubro, texto(d.rubro));
+    poner(col.foto, fotoUrl ? '=HYPERLINK("' + fotoUrl + '","Ver foto")' : '');
+    poner(col.cargado, new Date());
+    poner(col.id, d.id);
+    hoja.appendRow(fila);
+    const n = hoja.getLastRow();
+    if (extras.length && col.mas) hoja.getRange(n, col.mas).setRichTextValue(textoConLinks(extras));
+    if (col.fecha) hoja.getRange(n, col.fecha).setNumberFormat('dd/MM/yyyy');
+    [col.neto, col.iva, col.total].forEach(function (c) { if (c) hoja.getRange(n, c).setNumberFormat('"$" #,##0.00'); });
+    if (col.cargado) hoja.getRange(n, col.cargado).setNumberFormat('dd/MM/yyyy HH:mm');
     return { ok: true, fotoUrl: fotoUrl, fotosExtra: extras };
   } finally {
     lock.releaseLock();
   }
 }
 
-// Borra la fila del comprobante y manda su foto a la papelera de Drive
-// (desde la papelera se puede recuperar durante 30 días).
+// Borra la fila del comprobante y manda sus fotos a la papelera de Drive
+// (desde la papelera se pueden recuperar durante 30 días).
 function borrar(d) {
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
-    const hoja = obtenerHoja();
-    const ultima = hoja.getLastRow();
-    if (ultima < 2) return { ok: true, borrado: false };
-    const ids = hoja.getRange(2, COL_ID, ultima - 1, 1).getValues();
-    for (let i = ids.length - 1; i >= 0; i--) {
-      if (ids[i][0] !== d.id) continue;
-      const fila = i + 2;
+    // Primero en la hoja de su campo; si no está, en las demás.
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const nombres = [nombreHoja(d.campo)].concat(CAMPOS, [HOJA_VIEJA]);
+    for (let k = 0; k < nombres.length; k++) {
+      const hoja = ss.getSheetByName(nombres[k]);
+      if (!hoja) continue;
+      const col = columnas(hoja);
+      const fila = buscarFila(hoja, col, d.id);
+      if (!fila) continue;
       const urls = [];
-      const m = hoja.getRange(fila, COL_FOTO).getFormula().match(/"(https:[^"]+)"/);
-      if (m) urls.push(m[1]);
-      linksDe(hoja.getRange(fila, COL_MAS)).forEach(function (u) { urls.push(u); });
+      const f = fotoDe(hoja, col, fila); if (f) urls.push(f);
+      if (col.mas) linksDe(hoja.getRange(fila, col.mas)).forEach(function (u) { urls.push(u); });
       urls.forEach(function (u) {
         const id = (u.match(/\/d\/([A-Za-z0-9_-]+)/) || [])[1];
         if (id) { try { DriveApp.getFileById(id).setTrashed(true); } catch (e) { /* la foto ya no estaba */ } }
@@ -133,36 +131,70 @@ function borrar(d) {
   }
 }
 
-// Devuelve todos los comprobantes de la planilla, para que la app
+// Devuelve los comprobantes de la hoja de un campo, para que la app
 // recupere el historial (celular nuevo, app reinstalada, cambios hechos en Sheets).
-function listar() {
-  const hoja = obtenerHoja();
+function listar(d) {
+  const hoja = hojaDe(d && d.campo);
+  const col = columnas(hoja);
   const ultima = hoja.getLastRow();
   if (ultima < 2) return { ok: true, items: [] };
-  const rango = hoja.getRange(2, 1, ultima - 1, COLUMNAS.length);
+  const rango = hoja.getRange(2, 1, ultima - 1, col.ancho);
   const valores = rango.getValues();
   const formulas = rango.getFormulas();
-  const ricos = hoja.getRange(2, COL_MAS, ultima - 1, 1).getRichTextValues();
+  const ricos = col.mas ? hoja.getRange(2, col.mas, ultima - 1, 1).getRichTextValues() : [];
   const zona = Session.getScriptTimeZone();
+  const v = function (fila, c) { return c ? fila[c - 1] : ''; };
+  const txt = function (x) { return String(x == null ? '' : x).replace(/^'/, ''); };
   const items = [];
-  valores.forEach((v, i) => {
-    const id = String(v[8] || '').trim();
-    if (!id || !(v[0] instanceof Date)) return;
-    const link = String(formulas[i][6] || '').match(/"(https:[^"]+)"/);
+  valores.forEach(function (fila, i) {
+    const id = String(v(fila, col.id) || '').trim();
+    const fecha = v(fila, col.fecha);
+    if (!id || !(fecha instanceof Date)) return;
+    const link = col.foto ? String(formulas[i][col.foto - 1] || '').match(/"(https:[^"]+)"/) : null;
+    const cargado = v(fila, col.cargado);
     items.push({
       id: id,
-      fecha: Utilities.formatDate(v[0], zona, 'yyyy-MM-dd'),
-      tipo: String(v[1]).replace(/^'/, ''),
-      lugar: String(v[2]).replace(/^'/, ''),
-      nro: String(v[3]).replace(/^'/, ''),
-      monto: Number(v[4]) || 0,
-      rubro: String(v[5]),
+      campo: CAMPOS.indexOf(hoja.getName()) >= 0 ? hoja.getName() : '',
+      fecha: Utilities.formatDate(fecha, zona, 'yyyy-MM-dd'),
+      tipo: txt(v(fila, col.tipo)),
+      lugar: txt(v(fila, col.lugar)),
+      nro: txt(v(fila, col.nro)),
+      neto: Number(v(fila, col.neto)) || 0,
+      iva: Number(v(fila, col.iva)) || 0,
+      monto: Number(v(fila, col.total)) || 0,
+      rubro: txt(v(fila, col.rubro)),
       fotoUrl: link ? link[1] : '',
-      fotosExtra: linksDeRico(ricos[i][0]),
-      cargado: v[7] instanceof Date ? v[7].toISOString() : ''
+      fotosExtra: col.mas ? linksDeRico(ricos[i][0]) : [],
+      cargado: cargado instanceof Date ? cargado.toISOString() : ''
     });
   });
   return { ok: true, items: items };
+}
+
+// Ubica cada columna por su título (sirve para la hoja vieja, que tiene "Monto" y otro orden).
+function columnas(hoja) {
+  const ancho = Math.max(hoja.getLastColumn(), 1);
+  const titulos = hoja.getRange(1, 1, 1, ancho).getValues()[0].map(function (t) { return String(t).trim(); });
+  const c = function (nombre) { const i = titulos.indexOf(nombre); return i >= 0 ? i + 1 : 0; };
+  return {
+    ancho: ancho, fecha: c('Fecha'), tipo: c('Tipo de comprobante'), lugar: c('Nombre / lugar'), nro: c('Nº de ticket'),
+    neto: c('Neto'), iva: c('IVA'), total: c('Total') || c('Monto'), rubro: c('Rubro'), foto: c('Foto'),
+    mas: c('Más fotos'), cargado: c('Cargado el'), id: c('ID')
+  };
+}
+
+function buscarFila(hoja, col, id) {
+  const ultima = hoja.getLastRow();
+  if (ultima < 2 || !col.id) return 0;
+  const ids = hoja.getRange(2, col.id, ultima - 1, 1).getValues();
+  for (let i = ids.length - 1; i >= 0; i--) if (ids[i][0] === id) return i + 2;
+  return 0;
+}
+
+function fotoDe(hoja, col, fila) {
+  if (!col.foto) return '';
+  const m = hoja.getRange(fila, col.foto).getFormula().match(/"(https:[^"]+)"/);
+  return m ? m[1] : '';
 }
 
 // Lee una foto de ticket/factura/recibo con Gemini y devuelve los datos que se vean.
@@ -182,6 +214,8 @@ function leerFoto(d) {
     '- fecha: fecha de emisión en formato AAAA-MM-DD. En Argentina las fechas se escriben día/mes/año.',
     '- numero: los ÚLTIMOS 4 DÍGITOS del número de comprobante (por ejemplo de "0004-00018233" son "8233"). No uses el CUIT, el punto de venta, el CAE ni números de teléfono.',
     '- monto: el TOTAL final a pagar, como número con punto decimal (ej. "$ 98.400,50" es 98400.5). No uses subtotales, IVA ni el precio por litro.',
+    '- neto: solo en Factura A, el importe NETO GRAVADO (subtotal sin IVA). Si hay varios netos gravados, sumalos. null si no figura.',
+    '- iva: solo en Factura A, el IVA total (suma de todas las alícuotas: 21%, 10,5%, 27%). null si no figura.',
     '- rubro: la categoría de gasto que mejor corresponda según lo que se compró, solo si es bastante claro. Combustible para nafta/gasoil; Veterinario para remedios, vacunas o servicios veterinarios de hacienda; Animales domésticos para perros/gatos/mascotas; Mantenimiento ganadero para alambres, bebederos, corrales, insumos de hacienda; Empleados/Empleados temporarios para sueldos o jornales.'
   ].join('\n');
   const cuerpo = {
@@ -197,6 +231,8 @@ function leerFoto(d) {
           fecha: { type: 'STRING', nullable: true },
           numero: { type: 'STRING', nullable: true },
           monto: { type: 'NUMBER', nullable: true },
+          neto: { type: 'NUMBER', nullable: true },
+          iva: { type: 'NUMBER', nullable: true },
           rubro: { type: 'STRING', nullable: true, enum: RUBROS_IA }
         }
       }
@@ -226,7 +262,9 @@ function leerFoto(d) {
           tipo: x.tipo || null,
           fecha: normalizarFecha(x.fecha),
           nro: dig ? dig.slice(-4).padStart(4, '0') : null,
-          monto: typeof x.monto === 'number' && x.monto > 0 ? Math.round(x.monto * 100) / 100 : null,
+          monto: importe(x.monto),
+          neto: importe(x.neto),
+          iva: importe(x.iva),
           rubro: RUBROS_IA.indexOf(x.rubro) >= 0 ? x.rubro : null
         }
       };
@@ -234,6 +272,8 @@ function leerFoto(d) {
   }
   return { ok: false, error: ultimoError || 'No se pudo leer la foto' };
 }
+
+function importe(x) { return typeof x === 'number' && x > 0 ? Math.round(x * 100) / 100 : null; }
 
 // Acepta AAAA-MM-DD o DD/MM/AAAA (también con año de 2 dígitos).
 function normalizarFecha(f) {
@@ -247,33 +287,30 @@ function normalizarFecha(f) {
   return anio + '-' + mes + '-' + dia;
 }
 
-/** Ejecutar una vez a mano: arma la hoja y pide los permisos. */
+/** Ejecutar una vez a mano: arma las hojas de los campos y pide los permisos. */
 function configurar() {
-  obtenerHoja();
+  CAMPOS.forEach(function (c) { hojaDe(c); });
   carpetaRaiz();
-  Logger.log('Listo. Ahora: Implementar → Nueva implementación → Aplicación web.');
+  Logger.log('Listo. Hojas: ' + CAMPOS.join(', ') + '. Ahora: Implementar → Nueva implementación → Aplicación web.');
 }
 
-function obtenerHoja() {
+function nombreHoja(campo) { return CAMPOS.indexOf(campo) >= 0 ? campo : HOJA_VIEJA; }
+
+function hojaDe(campo) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let hoja = ss.getSheetByName(HOJA);
+  const nombre = nombreHoja(campo);
+  let hoja = ss.getSheetByName(nombre);
   if (!hoja) {
-    hoja = ss.insertSheet(HOJA, 0);
+    hoja = ss.insertSheet(nombre, CAMPOS.indexOf(nombre) >= 0 ? CAMPOS.indexOf(nombre) : ss.getSheets().length);
     hoja.getRange(1, 1, 1, COLUMNAS.length).setValues([COLUMNAS])
       .setFontWeight('bold').setBackground('#2F5D3A').setFontColor('#FFFFFF');
     hoja.setFrozenRows(1);
-    hoja.setColumnWidths(1, COLUMNAS.length, 130);
+    hoja.setColumnWidths(1, COLUMNAS.length, 120);
     hoja.setColumnWidth(3, 220);
-    hoja.setColumnWidth(6, 180);
-    hoja.hideColumns(COL_ID);
+    hoja.setColumnWidth(8, 180);
+    hoja.hideColumns(COLUMNAS.indexOf('ID') + 1);
     const sobrante = ss.getSheetByName('Hoja 1') || ss.getSheetByName('Sheet1');
     if (sobrante && ss.getSheets().length > 1 && sobrante.getLastRow() === 0) ss.deleteSheet(sobrante);
-  }
-  // Planillas creadas antes de la versión 5: agrega el título de la columna nueva.
-  const titulo = hoja.getRange(1, COL_MAS);
-  if (!titulo.getValue()) {
-    titulo.setValue(COLUMNAS[COL_MAS - 1]).setFontWeight('bold').setBackground('#2F5D3A').setFontColor('#FFFFFF');
-    hoja.setColumnWidth(COL_MAS, 160);
   }
   return hoja;
 }
@@ -290,8 +327,11 @@ function carpetaRaiz() {
   return c;
 }
 
-function carpetaDelMes(y, m) {
-  const anio = subcarpeta(carpetaRaiz(), String(y));
+// Comprobantes / <campo> / <año> / <mes>
+function carpetaDelMes(campo, y, m) {
+  let raiz = carpetaRaiz();
+  if (CAMPOS.indexOf(campo) >= 0) raiz = subcarpeta(raiz, campo);
+  const anio = subcarpeta(raiz, String(y));
   return subcarpeta(anio, ('0' + m).slice(-2) + '-' + MESES[m - 1]);
 }
 
